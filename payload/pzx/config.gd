@@ -1,0 +1,52 @@
+extends Reference
+# Settings + persistence for the PZX payload. File: user://pzx/config.json.
+# Flat dictionary; unknown keys from newer payloads are preserved.
+
+const CFG_PATH := "user://pzx/config.json"
+const CFG_DIR := "user://pzx"
+
+const DEFAULTS := {
+	"agent_enabled": true,
+	"drive_p1": true,
+	"drive_p2": true,
+	"self_play": true,
+	"aggression": 0.5,
+	"defense": 0.6,
+	"reaction": 0.7,
+	"adaptivity": 0.5,
+	"show_menu": true,
+	"boot_ok": false,
+}
+
+var data := {}
+
+func load_config():
+	data = DEFAULTS.duplicate(true)
+	var f = File.new()
+	if f.file_exists(CFG_PATH):
+		if f.open(CFG_PATH, File.READ) == OK:
+			var parsed = JSON.parse(f.get_as_text())
+			f.close()
+			if parsed.error == OK and typeof(parsed.result) == TYPE_DICTIONARY:
+				for k in parsed.result:
+					data[k] = parsed.result[k]
+
+func save_config():
+	var d = Directory.new()
+	if not d.dir_exists(CFG_DIR):
+		d.make_dir_recursive(CFG_DIR)
+	var f = File.new()
+	if f.open(CFG_PATH, File.WRITE) == OK:
+		f.store_string(JSON.print(data, "  "))
+		f.close()
+
+func get_flag(name: String, dflt):
+	return data.get(name, dflt)
+
+func set_flag(name: String, value) -> void:
+	data[name] = value
+	save_config()
+
+func reset_defaults() -> void:
+	data = DEFAULTS.duplicate(true)
+	save_config()

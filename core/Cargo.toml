@@ -1,0 +1,25 @@
+[package]
+name = "patchcore"
+version = "0.1.0"
+edition = "2021"
+description = "APK inspection and injection core"
+
+[lib]
+name = "patchcore"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "patchcore-cli"
+path = "src/bin/cli.rs"
+
+[dependencies]
+jni = "0.21"
+# Pure-Rust inflate for reading DEFLATE entries (APK scripts). No C, no zlib.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = 3
+codegen-units = 1
+strip = true

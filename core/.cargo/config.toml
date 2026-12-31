@@ -1,0 +1,7 @@
+# Cross-link config for the Android target.
+# Host (musl) builds need nothing here and are used for `cargo test`.
+# The android linker is the NDK's clang under qemu-x86_64 with a Debian
+# glibc root (see wrapper). Final link only; host tests never touch it.
+[target.aarch64-linux-android]
+linker = "/root/.cache/and-code-tools/bin/rust-lld-wrapper.sh"
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
