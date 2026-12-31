@@ -32,7 +32,7 @@ const TAG := "PZX"
 const CACHE_PATH := "user://pzx/movedb.json"
 const CACHE_DIR := "user://pzx"
 # Bump when the action-dict shape changes so stale caches are not reused.
-const SCHEMA := 2
+const SCHEMA := 3
 
 var cache := {}          # key -> {"actions": Array, "ts": int}
 var loaded := false
@@ -118,7 +118,9 @@ func _scan(fighter) -> Array:
 			actions.append(_describe_state(state, category))
 	return actions
 
-# Build one move record from a CharacterState node, reading its hitbox children.
+# Build one move record from a CharacterState node, reading its hitbox children
+# and the state's own metadata. Everything here is read from the game's data, so
+# mod/custom characters are described with the same depth as the base roster.
 func _describe_state(state, category: String) -> Dictionary:
 	var hb := _hitbox_stats(state)
 	var a := {
@@ -138,6 +140,16 @@ func _describe_state(state, category: String) -> Dictionary:
 		"projectile": _field(state, "projectile_scene", null) != null,
 		"force_speed": _fixed_to_f(_field(state, "force_speed", "0.0")),
 		"enter_force_speed": _fixed_to_f(_field(state, "enter_force_speed", "0.0")),
+		# State-level tactical flags.
+		"combo_only": bool(_field(state, "combo_only", false)),
+		"neutral_only": bool(_field(state, "neutral_only", false)),
+		"beats_backdash": bool(_field(state, "beats_backdash", false)),
+		"super_effect": bool(_field(state, "super_effect_", false)) or int(_field(state, "super_level_", 0)) > 0,
+		"initiative_effect": bool(_field(state, "initiative_effect", false)),
+		"change_stance_to": String(_field(state, "change_stance_to", "")),
+		"fallback_state": String(_field(state, "fallback_state", "")),
+		"interruptible_on_opponent_turn": bool(_field(state, "interruptible_on_opponent_turn", false)),
+		"can_feint": bool(_field(state, "can_feint_if_possible", false)),
 		# Hitbox-derived combat stats.
 		"damage": int(hb.get("damage", 0)),
 		"startup": int(hb.get("startup", 0)),
@@ -146,14 +158,38 @@ func _describe_state(state, category: String) -> Dictionary:
 		"knockback": hb.get("knockback", 0.0),
 		"plus_frames": int(hb.get("plus", 0)),
 		"hitstun": int(hb.get("hitstun", 0)),
+		"hitbox_count": int(hb.get("hitbox_count", 0)),
+		"multi_hit": bool(hb.get("multi_hit", false)),
+		"followup": bool(hb.get("followup", false)),
+		"knockdown": bool(hb.get("knockdown", false)),
+		"wall_slam": bool(hb.get("wall_slam", false)),
+		"launch": bool(hb.get("launch", false)),
+		"hits_projectiles": bool(hb.get("hits_projectiles", false)),
+		"coverage_air": bool(hb.get("coverage_air", false)),
+		"coverage_ground": bool(hb.get("coverage_ground", false)),
+		"coverage_stand": bool(hb.get("coverage_stand", false)),
+		"parriable": bool(hb.get("parriable", false)),
+		"cancellable": bool(hb.get("cancellable", false)),
+		"hit_height": int(hb.get("hit_height", 1)),
 	}
 	return a
 
-# Scan a state's Hitbox children for damage/frame/geometry stats. Hitboxes are
-# scene children, present whether or not the state has been initialised.
+# Scan a state's Hitbox children for damage/frame/geometry/stats. Hitboxes are
+# scene children, present whether or not the state has been initialised. This
+# is the "detect everything" pass: beyond damage/startup/reach it also reads the
+# more hidden properties the styles and scoring care about — multi-hit loops,
+# combo follow-ups, knockdown / wall-slam, launches, projectile interaction,
+# coverage (vs grounded/aerial/standing), parriable / cancellable, and height.
 func _hitbox_stats(state) -> Dictionary:
-	var out := {"damage": 0, "startup": 999999, "active": 0, "reach": 0,
-		"knockback": 0.0, "plus": 0, "hitstun": 0}
+	var out := {
+		"damage": 0, "startup": 999999, "active": 0, "reach": 0,
+		"knockback": 0.0, "plus": 0, "hitstun": 0,
+		"hitbox_count": 0, "multi_hit": false, "followup": false,
+		"knockdown": false, "wall_slam": false, "launch": false,
+		"hits_projectiles": false, "coverage_air": false,
+		"coverage_ground": false, "coverage_stand": false,
+		"parriable": false, "cancellable": false, "hit_height": 1,
+	}
 	var children = state.get_children()
 	var seen_damage_box := false
 	for child in children:
@@ -172,6 +208,7 @@ func _hitbox_stats(state) -> Dictionary:
 		# HitboxType.Detect (6) is a sensor, not a damaging box.
 		var is_danger := hb_type != 6
 		if is_danger:
+			out.hitbox_count = int(out.hitbox_count) + 1
 			if dmg > int(out.damage):
 				out.damage = dmg
 				seen_damage_box = true
@@ -191,8 +228,37 @@ func _hitbox_stats(state) -> Dictionary:
 			var hs := int(_field(child, "hitstun_ticks", 0))
 			if hs > int(out.hitstun):
 				out.hitstun = hs
+			# Hidden / secondary properties.
+			if bool(_field(child, "looping", false)):
+				out.multi_hit = true
+			if String(_field(child, "followup_state", "")) != "":
+				out.followup = true
+			if bool(_field(child, "knockdown", false)) or bool(_field(child, "hard_knockdown", false)):
+				out.knockdown = true
+			if bool(_field(child, "wall_slam", false)):
+				out.wall_slam = true
+			# Knockback dir_y is a fixed-point string; negative = launched upward.
+			if _fixed_to_f(_field(child, "dir_y", "0.0")) < 0.0:
+				out.launch = true
+			if bool(_field(child, "hits_projectiles", false)):
+				out.hits_projectiles = true
+			if bool(_field(child, "hits_vs_aerial", false)):
+				out.coverage_air = true
+			if bool(_field(child, "hits_vs_grounded", false)):
+				out.coverage_ground = true
+			if bool(_field(child, "hits_vs_standing", false)):
+				out.coverage_stand = true
+			if bool(_field(child, "parriable", false)):
+				out.parriable = true
+			if bool(_field(child, "cancellable", false)):
+				out.cancellable = true
+			var hh := int(_field(child, "hit_height", 1))
+			if hh < int(out.hit_height):
+				out.hit_height = hh
 	if int(out.startup) == 999999:
 		out.startup = 0 if seen_damage_box else -1
+	if int(out.hitbox_count) > 1:
+		out.multi_hit = true
 	return out
 
 # The game stores many numeric tunables as fixed-point strings ("10.0").

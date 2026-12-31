@@ -29,6 +29,7 @@ var safety = null
 var movedb = null
 var adapt = null
 var neural = null      # optional, toggle "neural"
+var _styles = null     # playstyle profiles (styles.gd), lazily loaded
 var hooks = null
 
 var game = null
@@ -296,8 +297,20 @@ func _track_states(g):
 func _pick_best(actions: Array, fighter, opp, ctx: Dictionary) -> Dictionary:
 	var best = null
 	var best_score := -1e9
-	var aggression := float(cfg.get_flag("aggression", 0.5)) if cfg != null else 0.5
-	var defense := float(cfg.get_flag("defense", 0.6)) if cfg != null else 0.6
+	# The active playstyle re-biases every term below.
+	var st := _style_profile()
+	var base_aggr := float(cfg.get_flag("aggression", 0.5)) if cfg != null else 0.5
+	var base_def := float(cfg.get_flag("defense", 0.6)) if cfg != null else 0.6
+	var aggression := base_aggr * float(st.get("aggr", 1.0))
+	var defense := base_def * float(st.get("def", 1.0))
+	var risk := max(float(st.get("risk", 1.0)), 0.2)
+	var dmg_w := float(st.get("dmg", 1.0))
+	var super_w := float(st.get("super", 1.0))
+	var proj_w := float(st.get("proj", 1.0))
+	var grab_w := float(st.get("grab", 1.0))
+	var reach_w := float(st.get("reach", 1.0))
+	var combo_w := float(st.get("combo", 0.5))
+	var flashy_w := float(st.get("flashy", 0.0))
 	var threat := int(ctx.get("threat", 0))
 	var punish := bool(ctx.get("punish", false))
 	var dist := int(ctx.get("dist", 300))
@@ -315,7 +328,8 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary) -> Dictionary:
 			elif cls == "movement":
 				s += 0.6 * defense
 			else:
-				s -= 0.4
+				# Risk tolerance: bolder styles eat less of a penalty for attacking.
+				s -= 0.4 / risk
 		elif threat == 1:
 			if cls == "defense":
 				s += 0.8 * defense
@@ -328,30 +342,30 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary) -> Dictionary:
 				var startup := int(props.get("startup", -1))
 				if startup >= 0 and startup <= 8:
 					s += 0.5
+				s += dmg_w * 0.5 * float(props.get("damage", 0)) / 100.0
 			elif cls == "movement":
 				s += 0.4
 		elif threat == 0:
 			# Nothing incoming: prefer pressing offense over turtling.
 			if cls == "offense":
 				s += 0.3 * aggression
-				# Reward expected damage when safe.
-				s += 0.4 * float(props.get("damage", 0)) / 100.0 * aggression
+				s += 0.4 * dmg_w * float(props.get("damage", 0)) / 100.0 * aggression
 			elif cls == "defense":
 				s -= 0.1
-		# Spacing sense driven by the move's real reach, not name guesses.
+		# Spacing sense driven by the move's real reach, weighted by style.
 		var reach := int(props.get("reach", 0))
 		if dist > 260:
 			if bool(props.get("projectile", false)):
-				s += 0.9 * aggression
+				s += 0.9 * aggression * proj_w
 			elif reach >= dist - 40:
-				s += 0.3
+				s += 0.3 * reach_w
 			elif cls == "offense":
 				s += 0.1
 		elif dist < 90:
 			if cls == "offense":
 				s += 0.5 * aggression
 			if bool(props.get("is_grab", false)):
-				s += 0.3
+				s += 0.3 * grab_w
 		# A melee move that cannot physically reach is a liability.
 		if reach > 0 and dist > reach + 120 and not bool(props.get("projectile", false)):
 			s -= 0.5
@@ -359,11 +373,25 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary) -> Dictionary:
 		if int(props.get("super_level", 0)) > 0:
 			if supers > 0:
 				if hp_diff >= 0 or threat >= 1:
-					s += 0.8
+					s += 0.8 * super_w
 				else:
-					s += 0.2
+					s += 0.2 * super_w
 			else:
 				s -= 1.0
+		# Style-weighted preferences over the detected move properties.
+		if bool(props.get("projectile", false)):
+			s += 0.2 * proj_w
+		if bool(props.get("is_grab", false)):
+			s += 0.2 * grab_w
+		if bool(props.get("followup", false)):
+			s += 0.3 * combo_w
+		if flashy_w > 0.0:
+			s += flashy_w * _flashiness(props)
+		# Safe + advantageous moves are efficient (precision / punisher value these).
+		if bool(props.get("cancellable", false)) and int(props.get("plus_frames", -99)) >= 0:
+			s += 0.15 * dmg_w
+		# Exploration: rarer moves get a bonus under exploratory styles.
+		s += _style_explore(a, st)
 		# Anti-spam: avoid repeating the exact same move twice in a row.
 		if pid != 0 and last == String(a.name):
 			s -= 0.35
@@ -372,6 +400,44 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary) -> Dictionary:
 			best_score = s
 			best = a
 	return best
+
+# Active playstyle profile (styles.gd), with a safe neutral fallback.
+func _style_profile() -> Dictionary:
+	if _styles == null:
+		var s = load("res://pzx/styles.gd")
+		if s != null:
+			_styles = s.new()
+	if _styles != null:
+		var nm := String(cfg.get_flag("style", "balanced")) if cfg != null else "balanced"
+		if not _styles.is_valid(nm):
+			nm = _styles.default_style()
+		return _styles.profile(nm)
+	return {}
+
+# How "dramatic" a move is — what the flamboyant styles reward.
+func _flashiness(props: Dictionary) -> float:
+	var f := 0.3 * clamp(float(props.get("damage", 0)) / 100.0, 0.0, 1.5)
+	if bool(props.get("knockdown", false)):
+		f += 0.4
+	if bool(props.get("wall_slam", false)):
+		f += 0.5
+	if bool(props.get("super_effect", false)):
+		f += 0.5
+	if bool(props.get("multi_hit", false)):
+		f += 0.3
+	if bool(props.get("launch", false)):
+		f += 0.3
+	return f
+
+# Exploratory styles bonus rarer (less-learned) moves to speed up adaptation.
+func _style_explore(a: Dictionary, st: Dictionary) -> float:
+	var e := float(st.get("explore", 0.0))
+	if e <= 0.0:
+		return 0.0
+	var n := 0
+	if adapt != null:
+		n = int(adapt.counts.get(String(a.get("name", "")), 0))
+	return e * (1.0 / (1.0 + float(n)))
 
 # Combined learned adjustment: per-action linear model + optional neural net.
 func _learned_score(a: Dictionary, ctx: Dictionary) -> float:

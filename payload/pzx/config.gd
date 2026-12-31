@@ -20,6 +20,8 @@ const DEFAULTS := {
 	# every outcome and generalises to unseen/mod characters; toggle it off in
 	# the menu if you prefer the linear model + heuristics only.
 	"neural": true,
+	# Active playstyle persona (see styles.gd). "balanced" is the neutral default.
+	"style": "balanced",
 }
 
 var data := {}

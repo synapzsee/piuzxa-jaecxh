@@ -31,6 +31,18 @@ var lbl_status = null
 var lbl_versions = null
 var notice_lbl = null
 
+# Styles tab
+var _styles_menu = null    # styles.gd instance (list + descriptions)
+var style_option = null    # OptionButton choosing the playstyle
+var lbl_style_desc = null  # description of the selected style
+
+func _styles_mod():
+	if _styles_menu == null:
+		var s = load("res://pzx/styles.gd")
+		if s != null:
+			_styles_menu = s.new()
+	return _styles_menu
+
 func _ready():
 	layer = 96
 	_build()
@@ -57,7 +69,7 @@ func _build():
 	btn_panel.connect("pressed", self, "_on_menu_btn")
 	add_child(btn_panel)
 
-	# --- settings panel ---
+	# --- settings panel (tabbed: Agent / Styles) ---
 	panel = PanelContainer.new()
 	panel.name = "PZXPanel"
 	panel.rect_min_size = Vector2(560, 250)
@@ -65,17 +77,25 @@ func _build():
 	panel.visible = false
 	add_child(panel)
 
-	var scroll := ScrollContainer.new()
-	scroll.rect_min_size = Vector2(544, 234)
-	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	panel.add_child(scroll)
+	var tabs := TabContainer.new()
+	tabs.name = "PZXTabs"
+	tabs.rect_min_size = Vector2(548, 234)
+	tabs.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	tabs.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	panel.add_child(tabs)
+
+	# Tab 1: Agent — the existing controls.
+	var agent_scroll := ScrollContainer.new()
+	agent_scroll.name = "Agent"
+	agent_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	agent_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	tabs.add_child(agent_scroll)
 
 	var root := VBoxContainer.new()
 	root.rect_min_size = Vector2(520, 0)
 	root.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	root.add_constant_override("separation", 2)
-	scroll.add_child(root)
+	agent_scroll.add_child(root)
 
 	var title := Label.new()
 	title.text = "PZX — autoplay"
@@ -117,8 +137,39 @@ func _build():
 	row.add_child(_button(row, "Reset neural", "_on_reset_neural"))
 	row.add_child(_button(row, "Hide panel", "_on_hide"))
 
+	# Tab 2: Styles — pick the agent's playstyle persona.
+	var styles_scroll := ScrollContainer.new()
+	styles_scroll.name = "Styles"
+	styles_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	styles_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	tabs.add_child(styles_scroll)
+
+	var sroot := VBoxContainer.new()
+	sroot.rect_min_size = Vector2(520, 0)
+	sroot.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	sroot.add_constant_override("separation", 6)
+	styles_scroll.add_child(sroot)
+
+	var stitle := Label.new()
+	stitle.text = "PZX — playstyle"
+	sroot.add_child(stitle)
+
+	lbl_style_desc = Label.new()
+	lbl_style_desc.autowrap = true
+	lbl_style_desc.text = ""
+	lbl_style_desc.rect_min_size = Vector2(0, 44)
+	sroot.add_child(lbl_style_desc)
+
+	style_option = OptionButton.new()
+	style_option.name = "PZXStyleOption"
+	style_option.focus_mode = Control.FOCUS_NONE
+	style_option.rect_min_size = Vector2(0, 44)
+	style_option.connect("item_selected", self, "_on_style_selected")
+	sroot.add_child(style_option)
+	_populate_styles()
+
 func _version_line() -> String:
-	var v := "payload 0.2.0"
+	var v := "payload 0.3.0"
 	if engine != null and engine.cfg != null:
 		v += " | game " + str(engine.cfg.get_flag("_game_version_cache", "?"))
 	return v
@@ -237,6 +288,50 @@ func _on_reset_neural():
 		if lbl_status != null:
 			lbl_status.text = "neural network reset"
 
+# --- Styles tab ---
+
+func _populate_styles():
+	if style_option == null:
+		return
+	var sm = _styles_mod()
+	if sm == null:
+		return
+	style_option.clear()
+	for nm in sm.order():
+		style_option.add_item(sm.title(String(nm)))
+	_refresh_styles()
+
+func _on_style_selected(idx: int):
+	if cfg == null or style_option == null:
+		return
+	var sm = _styles_mod()
+	if sm == null:
+		return
+	var names = sm.order()
+	if idx < 0 or idx >= names.size():
+		return
+	var nm := String(names[idx])
+	cfg.set_flag("style", nm)
+	print(TAG, ": style -> ", nm)
+	_refresh_styles()
+
+func _refresh_styles():
+	if style_option == null or cfg == null:
+		return
+	var sm = _styles_mod()
+	if sm == null:
+		return
+	var cur := String(cfg.get_flag("style", sm.default_style()))
+	if not sm.is_valid(cur):
+		cur = sm.default_style()
+	var names = sm.order()
+	for i in range(names.size()):
+		if String(names[i]) == cur:
+			style_option.select(i)
+			break
+	if lbl_style_desc != null:
+		lbl_style_desc.text = sm.title(cur) + " — " + sm.describe(cur)
+
 func _on_hide():
 	panel_open = false
 	panel.visible = false
@@ -252,5 +347,6 @@ func _refresh():
 	if agent != null and lbl_status != null:
 		lbl_status.text = agent.summary()
 	_refresh_toggle()
+	_refresh_styles()
 	if sw_master != null and cfg != null:
 		sw_master.set_pressed_no_signal(bool(cfg.get_flag("agent_enabled", true)))
