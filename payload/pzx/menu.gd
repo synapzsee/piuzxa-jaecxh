@@ -203,7 +203,7 @@ func _build():
 	_populate_styles()
 
 func _version_line() -> String:
-	var v := "payload 0.4.0"
+	var v := "payload 0.5.0"
 	if engine != null and engine.cfg != null:
 		v += " | game " + str(engine.cfg.get_flag("_game_version_cache", "?"))
 	return v

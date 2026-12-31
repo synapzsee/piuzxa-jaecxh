@@ -66,6 +66,7 @@ var _stagnant := {1: false, 2: false}
 var combo_pid := 0                 # pid whose last connected move can be continued
 var combo_tick := -999             # game tick that combo was last confirmed
 var match_start_msec := 0          # for kill-fast reward shaping
+var recent_moves := {}             # pid -> recent move names (same-move penalty)
 
 var stats := {
 	"turns": 0, "submitted": 0, "hits_landed": 0, "exchanges_lost": 0,
@@ -96,6 +97,7 @@ func on_game_started(g, match_data):
 	combo_pid = 0
 	combo_tick = -999
 	match_start_msec = OS.get_ticks_msec()
+	recent_moves = {}
 	logged_submits = 0
 	projectiles = []
 	_hp_seen = {}
@@ -387,7 +389,6 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary) -> Dictionary:
 	var hp_diff := int(ctx.get("hp_diff", 0))
 	var supers := int(_field(fighter, "supers_available", 0))
 	var pid := _player_id(fighter)
-	var last := String(last_action.get(pid, ""))
 	# A combo window is open if our last connected move has a follow-up and the
 	# opponent is still inside the combinable window.
 	var combo_active := (combo_pid == pid
@@ -493,9 +494,17 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary) -> Dictionary:
 			s += 0.3
 		elif pred_cat == "movement" and threat == 0 and cls == "offense":
 			s += 0.2 * aggression
-		# Anti-spam: avoid repeating the exact same move twice in a row.
-		if pid != 0 and last == String(a.name):
-			s -= 0.35
+		# New detections: reversals / invulnerable dodges when pressured, and
+		# counter-hit pokes inside a punish window.
+		if threat >= 2 and (bool(props.get("backdash_iasa", false))
+				or bool(props.get("beats_backdash", false))):
+			s += 0.4 * defense
+		if threat >= 1 and bool(props.get("no_collision", false)):
+			s += 0.2
+		if punish and bool(props.get("can_counter_hit", false)):
+			s += 0.2
+		# Same-move penalty (history-based, recency-weighted).
+		s -= _repetition_penalty(pid, String(a.name))
 		s += _learned_score(a, ctx, st)
 		if s > best_score:
 			best_score = s
@@ -738,7 +747,30 @@ func _queue(pid: int, action: String, data, ctx: Dictionary, props: Dictionary):
 	pending[pid] = {"action": action, "data": data, "ts": OS.get_ticks_msec()}
 	last_action[pid] = action
 	last_action_ctx[pid] = ctx
+	# Remember the pick (most recent first) for the same-move penalty.
+	var hist = recent_moves.get(pid, [])
+	if typeof(hist) != TYPE_ARRAY:
+		hist = []
+	hist.insert(0, action)
+	if hist.size() > 8:
+		hist = hist.slice(0, 8)
+	recent_moves[pid] = hist
 	stats.turns = int(stats.get("turns", 0)) + 1
+
+# Same-move penalty: the more recently (and more often) a move has been used,
+# the harder it is penalised. Repeating the exact last move costs the most and
+# the penalty decays for older uses, so the agent keeps its options open instead
+# of machine-gunning one button.
+func _repetition_penalty(pid: int, name: String) -> float:
+	var hist = recent_moves.get(pid, [])
+	if typeof(hist) != TYPE_ARRAY or hist.empty():
+		return 0.0
+	var p := 0.0
+	for i in range(hist.size()):
+		if String(hist[i]) == name:
+			# i == 0 is the most recent use -> strongest, halving each step back.
+			p += 0.5 * pow(0.5, float(i))
+	return p
 
 # Called every frame by the engine node while the agent is active. Lets a
 # queued action wait for the UI panel to open (it does so a frame after the

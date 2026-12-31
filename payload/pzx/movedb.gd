@@ -32,8 +32,9 @@ const TAG := "PZX"
 const CACHE_PATH := "user://pzx/movedb.json"
 const CACHE_DIR := "user://pzx"
 # Bump when the action-dict shape or derived values change so stale caches are
-# not reused. (s4: reach now uses the true forward far-edge.)
-const SCHEMA := 4
+# not reused. (s4: reach uses the true forward far-edge. s5: hitbox scan now
+# keys off `hitbox_type` so body hurtboxes no longer pollute the attack stats.)
+const SCHEMA := 5
 
 var cache := {}          # key -> {"actions": Array, "ts": int}
 var loaded := false
@@ -151,6 +152,20 @@ func _describe_state(state, category: String) -> Dictionary:
 		"fallback_state": String(_field(state, "fallback_state", "")),
 		"interruptible_on_opponent_turn": bool(_field(state, "interruptible_on_opponent_turn", false)),
 		"can_feint": bool(_field(state, "can_feint_if_possible", false)),
+		# More state-level frame/behaviour data.
+		"iasa_at": int(_field(state, "iasa_at", -1)),
+		"backdash_iasa": bool(_field(state, "backdash_iasa", false)),
+		"no_collision": int(_field(state, "no_collision_start_frame", -1)) >= 0 or int(_field(state, "no_collision_end_frame", -1)) >= 0,
+		"land_cancel": bool(_field(state, "land_cancel", false)),
+		"endless": bool(_field(state, "endless", false)),
+		"hold_restart": String(_field(state, "hold_restart", "")),
+		"next_state_on_hold": bool(_field(state, "next_state_on_hold", false)),
+		"burst_cancellable": bool(_field(state, "burst_cancellable", false)),
+		"burstable": bool(_field(state, "burstable", false)),
+		"instant_cancellable": bool(_field(state, "instant_cancellable", false)),
+		"force_feintable": bool(_field(state, "force_feintable", false)),
+		"can_be_counterhit": bool(_field(state, "can_be_counterhit", true)),
+		"ticks_per_frame": int(_field(state, "ticks_per_frame", 1)),
 		# Hitbox-derived combat stats.
 		"damage": int(hb.get("damage", 0)),
 		"startup": int(hb.get("startup", 0)),
@@ -172,6 +187,13 @@ func _describe_state(state, category: String) -> Dictionary:
 		"parriable": bool(hb.get("parriable", false)),
 		"cancellable": bool(hb.get("cancellable", false)),
 		"hit_height": int(hb.get("hit_height", 1)),
+		"can_clash": bool(hb.get("can_clash", false)),
+		"beats_grab": bool(hb.get("beats_grab", false)),
+		"hits_otg": bool(hb.get("hits_otg", false)),
+		"ignore_armor": bool(hb.get("ignore_armor", false)),
+		"can_counter_hit": bool(hb.get("can_counter_hit", false)),
+		"hitlag": int(hb.get("hitlag", 0)),
+		"is_swept": bool(hb.get("is_swept", false)),
 	}
 	return a
 
@@ -190,15 +212,22 @@ func _hitbox_stats(state) -> Dictionary:
 		"hits_projectiles": false, "coverage_air": false,
 		"coverage_ground": false, "coverage_stand": false,
 		"parriable": false, "cancellable": false, "hit_height": 1,
+		"can_clash": false, "beats_grab": false, "hits_otg": false,
+		"ignore_armor": false, "can_counter_hit": false, "hitlag": 0,
+		"is_swept": false,
 	}
 	var children = state.get_children()
 	var seen_damage_box := false
 	for child in children:
 		if child == null or typeof(child) != TYPE_OBJECT:
 			continue
-		# Duck-type a Hitbox: it carries an `active_ticks` field (never null on
-		# one; Object.get returns null for a property that doesn't exist).
-		if child.get("active_ticks") == null:
+		# Duck-type a REAL Hitbox via a property only the Hitbox class defines
+		# (`hitbox_type`). HurtboxState and LimbHurtbox also extend CollisionBox
+		# and carry active_ticks/x/y/width, so keying off those folded the
+		# fighter's own body hurtboxes into the attack stats — which is what made
+		# reach read too large and inconsistent. SweptHitbox extends Hitbox, so
+		# it is correctly included here.
+		if child.get("hitbox_type") == null:
 			continue
 		var dmg := int(_field(child, "damage", 0))
 		var start := int(_field(child, "start_tick", 0))
@@ -264,6 +293,22 @@ func _hitbox_stats(state) -> Dictionary:
 			var hh := int(_field(child, "hit_height", 1))
 			if hh < int(out.hit_height):
 				out.hit_height = hh
+			# Extra combat properties.
+			if bool(_field(child, "can_clash", false)):
+				out.can_clash = true
+			if bool(_field(child, "beats_grab", false)):
+				out.beats_grab = true
+			if bool(_field(child, "hits_otg", false)):
+				out.hits_otg = true
+			if bool(_field(child, "ignore_armor", false)):
+				out.ignore_armor = true
+			if bool(_field(child, "can_counter_hit", false)):
+				out.can_counter_hit = true
+			var hl := int(_field(child, "victim_hitlag", _field(child, "hitlag_ticks", 0)))
+			if hl > int(out.hitlag):
+				out.hitlag = hl
+			if bool(child.get("IS_SWEPT") == true):
+				out.is_swept = true
 	if int(out.startup) == 999999:
 		out.startup = 0 if seen_damage_box else -1
 	if int(out.hitbox_count) > 1:
