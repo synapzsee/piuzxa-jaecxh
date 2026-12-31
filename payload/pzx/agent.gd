@@ -673,6 +673,12 @@ func _submit(pid: int, action: String, data) -> bool:
 		if not bool(_field(panel, "active", true)):
 			return false
 		action = _safe_action(fighter, action)
+		# Click the move's button first, exactly like a human selecting it, so the
+		# panel reaches the real "move selected" state (current_button set,
+		# fighter_extra updated, data node shown). on_action_submitted then commits
+		# a complete get_extra() — the online commit/reveal replays that extra, so
+		# skipping the selection step desyncs multiplayer.
+		_ui_select_move(panel, action)
 		data = _real_data(panel, action, fighter, data)
 		panel.callv("on_action_submitted", [action, data])
 		stats.submitted = int(stats.get("submitted", 0)) + 1
@@ -733,6 +739,21 @@ func _button_for(panel, action_name: String):
 			if String(_field(b, "action_name", "")) == action_name:
 				return b
 	return null
+
+# Simulate clicking the move's button (the panel's real selection handler) so the
+# UI holds the same state a human click leaves behind: current_button set,
+# fighter_extra updated with the selected move, data node shown. This is what
+# makes get_extra() complete for the online commit/reveal. No-op when there is
+# no button for this action or it isn't currently clickable.
+func _ui_select_move(panel, action: String):
+	if not panel.has_method("on_action_selected"):
+		return
+	var button = _button_for(panel, action)
+	if button == null:
+		return
+	if bool(_call(button, "get_disabled", [])):
+		return
+	panel.callv("on_action_selected", [action, button])
 
 func _panel(pid: int):
 	var net = _network()
