@@ -31,8 +31,9 @@ extends Reference
 const TAG := "PZX"
 const CACHE_PATH := "user://pzx/movedb.json"
 const CACHE_DIR := "user://pzx"
-# Bump when the action-dict shape changes so stale caches are not reused.
-const SCHEMA := 3
+# Bump when the action-dict shape or derived values change so stale caches are
+# not reused. (s4: reach now uses the true forward far-edge.)
+const SCHEMA := 4
 
 var cache := {}          # key -> {"actions": Array, "ts": int}
 var loaded := false
@@ -216,7 +217,15 @@ func _hitbox_stats(state) -> Dictionary:
 				out.startup = start
 			if act > int(out.active):
 				out.active = act
-			var reach := abs(x) + w
+			# Forward reach = the far edge of the hitbox from the fighter's
+			# centre (x is the forward offset, width the half-width). Using the
+			# true far edge instead of the maximum extent avoids over-reporting
+			# reach for boxes that sit off-centre or behind the fighter — which
+			# is what made some (mod) hitboxes read a little larger than they
+			# actually play.
+			var reach := x + w
+			if reach < 0:
+				reach = 0
 			if reach > int(out.reach):
 				out.reach = reach
 			var kb := _fixed_to_f(_field(child, "knockback", "0.0"))

@@ -53,9 +53,19 @@ var state_dur := {}        # state name -> {"count": int, "total": int, "max": i
 var _st_key := {1: "", 2: ""}   # pid -> current state name
 var _st_start := {1: 0, 2: 0}   # pid -> ms when the current state started
 
-# Lightweight opponent model: how often the non-driven side picks each move.
+# Lightweight opponent model: how often the non-driven side picks each move,
+# and by category — used to predict what it will do next.
 var opp_counts := {}
+var opp_cat_counts := {}
 var opp_total := 0
+
+# Reward-shaping / cognition state:
+var momentum := {1: 0.0, 2: 0.0}   # pid -> recent damage dealt (decays over time)
+var _pos_hist := {}                # pid -> recent x positions (stagnation sense)
+var _stagnant := {1: false, 2: false}
+var combo_pid := 0                 # pid whose last connected move can be continued
+var combo_tick := -999             # game tick that combo was last confirmed
+var match_start_msec := 0          # for kill-fast reward shaping
 
 var stats := {
 	"turns": 0, "submitted": 0, "hits_landed": 0, "exchanges_lost": 0,
@@ -78,7 +88,14 @@ func on_game_started(g, match_data):
 	last_move_props = {}
 	opp_last_action = ""
 	opp_counts = {}
+	opp_cat_counts = {}
 	opp_total = 0
+	momentum = {1: 0.0, 2: 0.0}
+	_pos_hist = {}
+	_stagnant = {1: false, 2: false}
+	combo_pid = 0
+	combo_tick = -999
+	match_start_msec = OS.get_ticks_msec()
 	logged_submits = 0
 	projectiles = []
 	_hp_seen = {}
@@ -150,8 +167,13 @@ func on_game_ended(g, winner):
 	stats.matches = stats.get("matches", 1)
 	var w = int(winner)
 	if w == 1 or w == 2:
+		# Kill-fast shaping: the objective is to win, so reward closing the match
+		# quickly and apply a small penalty for dragging it out. The penalty is
+		# paired with the speed reward (and kept minor) so it nudges, not punishes.
+		var dur_sec := float(OS.get_ticks_msec() - match_start_msec) / 1000.0
+		var speed := clamp((90.0 - dur_sec) / 90.0, -0.5, 1.0)
 		if last_action.has(w):
-			_adapt_reward(String(last_action[w]), last_action_ctx.get(w, {}), 2.0, w)
+			_adapt_reward(String(last_action[w]), last_action_ctx.get(w, {}), 2.0 + speed, w)
 		var loser = (w % 2) + 1
 		if last_action.has(loser):
 			_adapt_reward(String(last_action[loser]), last_action_ctx.get(loser, {}), -1.0, loser)
@@ -161,6 +183,7 @@ func on_game_ended(g, winner):
 		neural.save_state()
 	pending = {}
 	turn_player = 0
+	combo_pid = 0
 
 # ---------------------------------------------------------------- hooks
 
@@ -202,6 +225,8 @@ func on_player_acted(player, action, data, extra):
 		opp_last_action = act
 		opp_last_ctx = last_action_ctx.get(pid, {})
 		opp_counts[act] = int(opp_counts.get(act, 0)) + 1
+		var ocat := _classify_action(act)
+		opp_cat_counts[ocat] = int(opp_cat_counts.get(ocat, 0)) + 1
 		opp_total += 1
 	elif opp_last_action == "":
 		opp_last_action = act
@@ -249,8 +274,45 @@ func tick(g):
 			" pending=", pending.keys())
 	# Track opponent state durations for punish-window detection.
 	_track_states(g)
+	# Position history (stagnation sense) + momentum decay.
+	_track_position(g)
+	_decay_momentum()
 	# Drop dead projectiles.
 	_prune_projectiles()
+
+# Record recent horizontal position so we can tell when we are standing around.
+func _track_position(g):
+	for pid in [1, 2]:
+		var f = _player(g, pid)
+		if f == null:
+			continue
+		var p = _call(f, "get_pos", [])
+		if p == null or typeof(p) != TYPE_VECTOR2:
+			continue
+		var hist = _pos_hist.get(pid, [])
+		hist.append(float(p.x))
+		if hist.size() > 120:
+			hist = hist.slice(hist.size() - 120)
+		_pos_hist[pid] = hist
+		if hist.size() >= 40:
+			var mn := float(hist[0])
+			var mx := float(hist[0])
+			for v in hist:
+				var fv := float(v)
+				if fv < mn:
+					mn = fv
+				if fv > mx:
+					mx = fv
+			# Barely any horizontal movement over the window => stagnant.
+			_stagnant[pid] = (mx - mn) < 28.0
+
+func _decay_momentum():
+	for pid in [1, 2]:
+		var m := float(momentum.get(pid, 0.0))
+		if m > 0.0:
+			momentum[pid] = m * 0.995
+		elif m < 0.0:
+			momentum[pid] = m * 0.995
 
 func _track_hp(g):
 	# Cheap proxy for landed hits: opponent hp dropping while we hold the
@@ -261,13 +323,21 @@ func _track_hp(g):
 		if me == null or opp == null:
 			continue
 		var hp := int(_field(opp, "hp", -1))
-		var prev = _hp_seen.get(pid, hp)
+		var prev := int(_hp_seen.get(pid, hp))
 		_hp_seen[pid] = hp
 		if hp >= 0 and hp < prev and prev - hp >= 5 and last_action.has(pid):
 			var act := String(last_action[pid])
+			var dmg := prev - hp
+			momentum[pid] = float(momentum.get(pid, 0.0)) + float(dmg)
 			if _classify_action(act) == "offense":
 				stats.hits_landed = int(stats.get("hits_landed", 0)) + 1
 				_adapt_reward(act, last_action_ctx.get(pid, {}), 0.25, pid)
+				# Combo knowledge: if the move that just connected has a follow-up,
+				# mark a combo window so the next decision prefers chaining it.
+				var props: Dictionary = props_by_name.get(act, {})
+				if bool(props.get("followup", false)):
+					combo_pid = pid
+					combo_tick = int(_field(g, "current_tick", 0))
 
 func _track_states(g):
 	var now := int(OS.get_ticks_msec())
@@ -318,6 +388,13 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary) -> Dictionary:
 	var supers := int(_field(fighter, "supers_available", 0))
 	var pid := _player_id(fighter)
 	var last := String(last_action.get(pid, ""))
+	# A combo window is open if our last connected move has a follow-up and the
+	# opponent is still inside the combinable window.
+	var combo_active := (combo_pid == pid
+		and (int(_field(game, "current_tick", 0)) - combo_tick) < 40)
+	var stagnant := bool(ctx.get("stagnant", false))
+	var press := float(st.get("press", 1.0))
+	var pred_cat := String(ctx.get("pred_category", ""))
 	for a in actions:
 		var s := 0.0
 		var cls := _classify_cand(a)
@@ -392,27 +469,58 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary) -> Dictionary:
 			s += 0.15 * dmg_w
 		# Exploration: rarer moves get a bonus under exploratory styles.
 		s += _style_explore(a, st)
+		# Combo continuation: with a window open, favour moves that keep the
+		# string alive (follow-ups and offense), scaling with the combo style.
+		if combo_active:
+			if bool(props.get("followup", false)):
+				s += 0.6 * combo_w + 0.3
+			elif cls == "offense":
+				s += 0.3 * combo_w
+		# Stagnation / pressure: standing around is penalised (passive defense is
+		# docked) and advancing/attacking is rewarded — a paired nudge, scaled by
+		# the style's pressure drive. This keeps the agent hunting the KO.
+		if stagnant:
+			if cls == "movement":
+				s += 0.4 * press
+			elif cls == "offense":
+				s += 0.3 * press * aggression
+			elif cls == "defense":
+				s -= 0.25 * press
+		# Prediction: pre-empt the opponent's likely category. If it tends to
+		# attack, prep a defense even before the threat registers; if it tends to
+		# reposition, take the initiative.
+		if pred_cat == "offense" and threat == 0 and cls == "defense":
+			s += 0.3
+		elif pred_cat == "movement" and threat == 0 and cls == "offense":
+			s += 0.2 * aggression
 		# Anti-spam: avoid repeating the exact same move twice in a row.
 		if pid != 0 and last == String(a.name):
 			s -= 0.35
-		s += _learned_score(a, ctx)
+		s += _learned_score(a, ctx, st)
 		if s > best_score:
 			best_score = s
 			best = a
 	return best
 
-# Active playstyle profile (styles.gd), with a safe neutral fallback.
+# Active playstyle profile (styles.gd), with a safe neutral fallback. Supports
+# mixing: a primary style blended toward a secondary style (or "omni") by the
+# configured blend amount, so e.g. flamboyant+zealot or "mix it all" works.
 func _style_profile() -> Dictionary:
 	if _styles == null:
 		var s = load("res://pzx/styles.gd")
 		if s != null:
 			_styles = s.new()
-	if _styles != null:
-		var nm := String(cfg.get_flag("style", "balanced")) if cfg != null else "balanced"
-		if not _styles.is_valid(nm):
-			nm = _styles.default_style()
-		return _styles.profile(nm)
-	return {}
+	if _styles == null:
+		return {}
+	var primary := String(cfg.get_flag("style", "balanced")) if cfg != null else "balanced"
+	if not _styles.is_valid(primary):
+		primary = _styles.default_style()
+	var base: Dictionary = _styles.profile(primary)
+	var secondary := String(cfg.get_flag("style_mix", "")) if cfg != null else ""
+	var blend := float(cfg.get_flag("style_blend", 0.0)) if cfg != null else 0.0
+	if secondary != "" and _styles.is_valid(secondary) and blend > 0.0:
+		base = _styles.blend(base, _styles.profile(secondary), blend)
+	return base
 
 # How "dramatic" a move is — what the flamboyant styles reward.
 func _flashiness(props: Dictionary) -> float:
@@ -440,12 +548,12 @@ func _style_explore(a: Dictionary, st: Dictionary) -> float:
 	return e * (1.0 / (1.0 + float(n)))
 
 # Combined learned adjustment: per-action linear model + optional neural net.
-func _learned_score(a: Dictionary, ctx: Dictionary) -> float:
+func _learned_score(a: Dictionary, ctx: Dictionary, st: Dictionary) -> float:
 	var s := 0.0
 	if adapt != null:
 		s += float(adapt.score_adjust(String(a.name), ctx)) * 0.5
 	if neural != null:
-		s += neural.predict(ctx, a.get("props", {})) * 0.6
+		s += neural.predict(ctx, a.get("props", {}), st) * 0.6
 	return s
 
 func _adapt_reward(action: String, ctx: Dictionary, r: float, pid: int = 0):
@@ -460,16 +568,20 @@ func _adapt_reward(action: String, ctx: Dictionary, r: float, pid: int = 0):
 			props = last_move_props.get(pid, {}).get(action, {})
 		if props.empty():
 			props = props_by_name.get(action, {})
-		neural.learn(ctx, props, r, adaptivity)
+		# The net learns under the active style mix, so it adapts to the persona.
+		neural.learn(ctx, props, _style_profile(), r, adaptivity)
 
 func _context(fighter, opp) -> Dictionary:
 	var ctx := {
 		"dist": 300, "hp_diff": 0, "threat": 0, "counter": false,
 		"meter": 0, "meter_max": 100, "punish": false,
+		"stagnant": false, "momentum": 0.0, "max_hp": 1500, "pred_category": "",
 	}
 	if fighter == null:
 		return ctx
+	var pid := _player_id(fighter)
 	ctx.hp_diff = int(_field(fighter, "hp", 0)) - int(_field(opp, "hp", 0))
+	ctx.max_hp = max(int(_field(fighter, "MAX_HEALTH", 1500)), 1)
 	ctx.meter = int(_field(fighter, "super_meter", 0))
 	var fp = _call(fighter, "get_pos", [])
 	var op = _call(opp, "get_pos", [])
@@ -478,7 +590,27 @@ func _context(fighter, opp) -> Dictionary:
 	ctx.threat = _threat_level(fighter, opp, ctx)
 	ctx.punish = _in_punish_window(opp)
 	ctx.counter = opp_last_action != "" and _is_slow_move(opp_last_action)
+	ctx.stagnant = bool(_stagnant.get(pid, false))
+	ctx.momentum = float(momentum.get(pid, 0.0))
+	ctx.pred_category = _predict_opp_category(opp)
 	return ctx
+
+# Predict the opponent's next move category from its observed habit. Returns ""
+# when there isn't enough data or no clear dominant pattern.
+func _predict_opp_category(opp) -> String:
+	if opp == null or opp_total < 4:
+		return ""
+	var best := ""
+	var best_n := 0
+	for cat in opp_cat_counts:
+		var n := int(opp_cat_counts[cat])
+		if n > best_n:
+			best_n = n
+			best = String(cat)
+	# Only commit to a prediction when it is a clear habit (>= 40% of samples).
+	if best == "" or best_n * 5 < opp_total * 2:
+		return ""
+	return best
 
 func _threat_level(fighter, opp, ctx: Dictionary) -> int:
 	if opp == null:

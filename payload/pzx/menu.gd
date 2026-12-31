@@ -32,9 +32,11 @@ var lbl_versions = null
 var notice_lbl = null
 
 # Styles tab
-var _styles_menu = null    # styles.gd instance (list + descriptions)
-var style_option = null    # OptionButton choosing the playstyle
-var lbl_style_desc = null  # description of the selected style
+var _styles_menu = null     # styles.gd instance (list + descriptions)
+var style_option = null     # OptionButton: primary playstyle
+var style_mix_option = null # OptionButton: secondary style to mix toward
+var sl_blend = null         # HSlider: primary<->secondary blend amount
+var lbl_style_desc = null   # description of the selected style / mix
 
 func _styles_mod():
 	if _styles_menu == null:
@@ -137,7 +139,7 @@ func _build():
 	row.add_child(_button(row, "Reset neural", "_on_reset_neural"))
 	row.add_child(_button(row, "Hide panel", "_on_hide"))
 
-	# Tab 2: Styles — pick the agent's playstyle persona.
+	# Tab 2: Styles — pick the agent's playstyle persona, and optionally mix it.
 	var styles_scroll := ScrollContainer.new()
 	styles_scroll.name = "Styles"
 	styles_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -147,18 +149,23 @@ func _build():
 	var sroot := VBoxContainer.new()
 	sroot.rect_min_size = Vector2(520, 0)
 	sroot.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	sroot.add_constant_override("separation", 6)
+	sroot.add_constant_override("separation", 5)
 	styles_scroll.add_child(sroot)
 
 	var stitle := Label.new()
 	stitle.text = "PZX — playstyle"
 	sroot.add_child(stitle)
 
+	# Description updates to explain whichever style / mix is selected.
 	lbl_style_desc = Label.new()
 	lbl_style_desc.autowrap = true
 	lbl_style_desc.text = ""
-	lbl_style_desc.rect_min_size = Vector2(0, 44)
+	lbl_style_desc.rect_min_size = Vector2(0, 64)
 	sroot.add_child(lbl_style_desc)
+
+	var prim_label := Label.new()
+	prim_label.text = "Primary style"
+	sroot.add_child(prim_label)
 
 	style_option = OptionButton.new()
 	style_option.name = "PZXStyleOption"
@@ -166,10 +173,37 @@ func _build():
 	style_option.rect_min_size = Vector2(0, 44)
 	style_option.connect("item_selected", self, "_on_style_selected")
 	sroot.add_child(style_option)
+
+	var mix_label := Label.new()
+	mix_label.text = "Mix toward (0% = pure primary)"
+	sroot.add_child(mix_label)
+
+	style_mix_option = OptionButton.new()
+	style_mix_option.name = "PZXStyleMixOption"
+	style_mix_option.focus_mode = Control.FOCUS_NONE
+	style_mix_option.rect_min_size = Vector2(0, 40)
+	style_mix_option.connect("item_selected", self, "_on_style_mix_selected")
+	sroot.add_child(style_mix_option)
+
+	var blend_box := HBoxContainer.new()
+	sroot.add_child(blend_box)
+	var blend_lbl := Label.new()
+	blend_lbl.text = "Blend"
+	blend_lbl.rect_min_size = Vector2(110, 0)
+	blend_box.add_child(blend_lbl)
+	sl_blend = HSlider.new()
+	sl_blend.min_value = 0.0
+	sl_blend.max_value = 1.0
+	sl_blend.step = 0.05
+	sl_blend.rect_min_size = Vector2(280, 32)
+	sl_blend.focus_mode = Control.FOCUS_NONE
+	sl_blend.connect("value_changed", self, "_on_style_blend")
+	blend_box.add_child(sl_blend)
+
 	_populate_styles()
 
 func _version_line() -> String:
-	var v := "payload 0.3.0"
+	var v := "payload 0.4.0"
 	if engine != null and engine.cfg != null:
 		v += " | game " + str(engine.cfg.get_flag("_game_version_cache", "?"))
 	return v
@@ -290,29 +324,54 @@ func _on_reset_neural():
 
 # --- Styles tab ---
 
+func _style_names() -> Array:
+	var sm = _styles_mod()
+	if sm == null:
+		return []
+	return sm.selectable()
+
 func _populate_styles():
 	if style_option == null:
 		return
 	var sm = _styles_mod()
 	if sm == null:
 		return
+	# Primary: every real style plus the omni mix.
 	style_option.clear()
-	for nm in sm.order():
+	for nm in sm.selectable():
 		style_option.add_item(sm.title(String(nm)))
+	# Mix: "(none)" first, then the same choices.
+	if style_mix_option != null:
+		style_mix_option.clear()
+		style_mix_option.add_item("(none)")
+		for nm in sm.selectable():
+			style_mix_option.add_item(sm.title(String(nm)))
 	_refresh_styles()
 
 func _on_style_selected(idx: int):
-	if cfg == null or style_option == null:
+	if cfg == null:
 		return
-	var sm = _styles_mod()
-	if sm == null:
-		return
-	var names = sm.order()
+	var names := _style_names()
 	if idx < 0 or idx >= names.size():
 		return
 	var nm := String(names[idx])
 	cfg.set_flag("style", nm)
 	print(TAG, ": style -> ", nm)
+	_refresh_styles()
+
+func _on_style_mix_selected(idx: int):
+	if cfg == null:
+		return
+	var names := _style_names()
+	# Index 0 is "(none)" -> no mix.
+	var nm := "" if idx <= 0 else String(names[idx - 1])
+	cfg.set_flag("style_mix", nm)
+	_refresh_styles()
+
+func _on_style_blend(value: float):
+	if cfg == null:
+		return
+	cfg.set_flag("style_blend", clamp(value, 0.0, 1.0))
 	_refresh_styles()
 
 func _refresh_styles():
@@ -321,16 +380,37 @@ func _refresh_styles():
 	var sm = _styles_mod()
 	if sm == null:
 		return
+	var names := _style_names()
+	# Primary selection.
 	var cur := String(cfg.get_flag("style", sm.default_style()))
 	if not sm.is_valid(cur):
 		cur = sm.default_style()
-	var names = sm.order()
 	for i in range(names.size()):
 		if String(names[i]) == cur:
 			style_option.select(i)
 			break
+	# Mix selection + blend amount.
+	var mix := String(cfg.get_flag("style_mix", ""))
+	if style_mix_option != null:
+		var mi := 0
+		for i in range(names.size()):
+			if String(names[i]) == mix:
+				mi = i + 1
+				break
+		style_mix_option.select(mi)
+	if sl_blend != null:
+		sl_blend.set_value_no_signal(clamp(float(cfg.get_flag("style_blend", 0.0)), 0.0, 1.0))
+	# The description explains whichever style / mix is active.
 	if lbl_style_desc != null:
-		lbl_style_desc.text = sm.title(cur) + " — " + sm.describe(cur)
+		lbl_style_desc.text = _style_desc_text(sm, cur, mix,
+			float(cfg.get_flag("style_blend", 0.0)))
+
+func _style_desc_text(sm, primary: String, mix: String, blend: float) -> String:
+	var pct := int(round(blend * 100.0))
+	if mix == "" or blend <= 0.0:
+		return sm.title(primary) + " — " + sm.describe(primary)
+	var head := "%s %d%% + %s %d%%" % [sm.title(primary), 100 - pct, sm.title(mix), pct]
+	return head + "\n" + sm.describe(primary) + "\n" + sm.describe(mix)
 
 func _on_hide():
 	panel_open = false

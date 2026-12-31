@@ -22,6 +22,10 @@ const DEFAULTS := {
 	"neural": true,
 	# Active playstyle persona (see styles.gd). "balanced" is the neutral default.
 	"style": "balanced",
+	# Style mixing: blend the primary style toward a secondary style (or "omni"
+	# for a mix of everything). style_blend is 0..1 (0 = pure primary).
+	"style_mix": "",
+	"style_blend": 0.0,
 }
 
 var data := {}
