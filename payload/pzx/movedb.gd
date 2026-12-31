@@ -1,19 +1,38 @@
 extends Reference
-# Runtime move database.
+# Runtime move database — the agent's "move knowledge".
 #
 # Every fighter's action set is discovered live from `action_cancels`
 # (populated by BaseChar at match setup from state_machine children grouped
-# by `interrupt_from` categories), plus each state's metadata. Results are
-# cached per (game version, character) in user://pzx/movedb.json so repeat
-# matches don't rescan. New characters/moves added by the game or by other
-# mods show up automatically on the next match — nothing is hardcoded here.
+# by `interrupt_from` categories), plus each state's metadata AND its hitbox
+# geometry. Results are cached per (game version, character, schema) in
+# user://pzx/movedb.json so repeat matches don't rescan. New characters/moves
+# added by the game or by other mods show up automatically on the next match —
+# nothing about any specific character is hardcoded here.
 #
-# All optional fields go through _field() (Object.get with a default), which
-# is the safe access pattern across game versions.
+# The extracted properties are what make the agent general-purpose: instead of
+# guessing a move's role from its name, we read the game's own data for it —
+#   type / air_type      the real ActionType enum + grounded/aerial requirement
+#   damage               max hitbox damage (the move's actual reward)
+#   startup              earliest damaging hitbox frame (how fast it comes out)
+#   active               longest active window (how long it stays dangerous)
+#   reach                horizontal extent of the hitbox (can it even connect?)
+#   knockback            launch power (spacing / KO potential)
+#   plus_frames          frame advantage on hit
+#   hitstun              how long the victim is locked
+#   projectile           spawns a ranged object
+#   grab / guard_break   special hit properties
+#   super_level          meter cost
+#   anim_length          total move length (recovery proxy)
+#   force_speed          self-propelled travel distance
+#
+# All optional fields go through _field() (Object.get with a default), the safe
+# access pattern across game versions and mod characters.
 
 const TAG := "PZX"
 const CACHE_PATH := "user://pzx/movedb.json"
 const CACHE_DIR := "user://pzx"
+# Bump when the action-dict shape changes so stale caches are not reused.
+const SCHEMA := 2
 
 var cache := {}          # key -> {"actions": Array, "ts": int}
 var loaded := false
@@ -66,7 +85,7 @@ func char_name(fighter) -> String:
 	return display if display != "" else "?"
 
 func cache_key(fighter, game_version: String) -> String:
-	return game_version + "|" + char_name(fighter)
+	return game_version + "|" + char_name(fighter) + "|s" + str(SCHEMA)
 
 func actions_for(fighter, game_version: String) -> Array:
 	load_cache()
@@ -96,17 +115,93 @@ func _scan(fighter) -> Array:
 				continue
 			if not bool(_field(state, "show_in_menu", true)):
 				continue
-			var a := {
-				"name": String(_field(state, "name", "")),
-				"title": String(_field(state, "title", "")),
-				"category": String(category),
-				"has_data_ui": _field(state, "data_ui_scene", null) != null,
-				"reversible": bool(_field(state, "reversible", false)),
-				"timings": String(_field(state, "animation_timings", "")),
-				"ticks_per_frame": int(_field(state, "ticks_per_frame", 1)),
-			}
-			actions.append(a)
+			actions.append(_describe_state(state, category))
 	return actions
+
+# Build one move record from a CharacterState node, reading its hitbox children.
+func _describe_state(state, category: String) -> Dictionary:
+	var hb := _hitbox_stats(state)
+	var a := {
+		"name": String(_field(state, "name", "")),
+		"title": String(_field(state, "title", "")),
+		"category": String(category),
+		"has_data_ui": _field(state, "data_ui_scene", null) != null,
+		"reversible": bool(_field(state, "reversible", false)),
+		# Real gameplay classification (ActionType enum), not name guesses.
+		"type": int(_field(state, "type", 0)),
+		"air_type": int(_field(state, "air_type", 0)),
+		"super_level": int(_field(state, "super_level_", 0)),
+		"anim_length": int(_field(state, "anim_length", 1)),
+		"has_hitboxes": bool(_field(state, "has_hitboxes", false)),
+		"is_grab": bool(_field(state, "is_grab", false)),
+		"is_guard_break": bool(_field(state, "is_guard_break", false)),
+		"projectile": _field(state, "projectile_scene", null) != null,
+		"force_speed": _fixed_to_f(_field(state, "force_speed", "0.0")),
+		"enter_force_speed": _fixed_to_f(_field(state, "enter_force_speed", "0.0")),
+		# Hitbox-derived combat stats.
+		"damage": int(hb.get("damage", 0)),
+		"startup": int(hb.get("startup", 0)),
+		"active": int(hb.get("active", 0)),
+		"reach": int(hb.get("reach", 0)),
+		"knockback": hb.get("knockback", 0.0),
+		"plus_frames": int(hb.get("plus", 0)),
+		"hitstun": int(hb.get("hitstun", 0)),
+	}
+	return a
+
+# Scan a state's Hitbox children for damage/frame/geometry stats. Hitboxes are
+# scene children, present whether or not the state has been initialised.
+func _hitbox_stats(state) -> Dictionary:
+	var out := {"damage": 0, "startup": 999999, "active": 0, "reach": 0,
+		"knockback": 0.0, "plus": 0, "hitstun": 0}
+	var children = state.get_children()
+	var seen_damage_box := false
+	for child in children:
+		if child == null or typeof(child) != TYPE_OBJECT:
+			continue
+		# Duck-type a Hitbox: it carries an `active_ticks` field (never null on
+		# one; Object.get returns null for a property that doesn't exist).
+		if child.get("active_ticks") == null:
+			continue
+		var dmg := int(_field(child, "damage", 0))
+		var start := int(_field(child, "start_tick", 0))
+		var act := int(_field(child, "active_ticks", 0))
+		var w := int(_field(child, "width", 0))
+		var x := int(_field(child, "x", 0))
+		var hb_type := int(_field(child, "hitbox_type", 0))
+		# HitboxType.Detect (6) is a sensor, not a damaging box.
+		var is_danger := hb_type != 6
+		if is_danger:
+			if dmg > int(out.damage):
+				out.damage = dmg
+				seen_damage_box = true
+			if start >= 0 and start < int(out.startup):
+				out.startup = start
+			if act > int(out.active):
+				out.active = act
+			var reach := abs(x) + w
+			if reach > int(out.reach):
+				out.reach = reach
+			var kb := _fixed_to_f(_field(child, "knockback", "0.0"))
+			if kb > float(out.knockback):
+				out.knockback = kb
+			var pf := int(_field(child, "plus_frames", 0))
+			if pf > int(out.plus):
+				out.plus = pf
+			var hs := int(_field(child, "hitstun_ticks", 0))
+			if hs > int(out.hitstun):
+				out.hitstun = hs
+	if int(out.startup) == 999999:
+		out.startup = 0 if seen_damage_box else -1
+	return out
+
+# The game stores many numeric tunables as fixed-point strings ("10.0").
+func _fixed_to_f(v) -> float:
+	if v == null:
+		return 0.0
+	if typeof(v) == TYPE_STRING:
+		return float(String(v))
+	return float(v)
 
 func describe(fighter, game_version: String) -> String:
 	var actions := actions_for(fighter, game_version)

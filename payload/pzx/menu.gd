@@ -23,6 +23,7 @@ var sw_master = null
 var sw_p1 = null
 var sw_p2 = null
 var sw_selfplay = null
+var sw_neural = null
 var sl_aggr = null
 var sl_def = null
 var sl_adapt = null
@@ -90,6 +91,7 @@ func _build():
 	sw_p1 = _check(root, "Drive player 1", "drive_p1", true)
 	sw_p2 = _check(root, "Drive player 2", "drive_p2", true)
 	sw_selfplay = _check(root, "Self-play both sides (singleplayer)", "self_play", true)
+	sw_neural = _check(root, "Neural network (online-learned, experimental)", "neural", false)
 
 	root.add_child(_spacer())
 
@@ -112,10 +114,11 @@ func _build():
 	root.add_child(row)
 	row.add_child(_button(row, "Rebuild move DB", "_on_rebuild"))
 	row.add_child(_button(row, "Reset adaptive model", "_on_reset_adapt"))
+	row.add_child(_button(row, "Reset neural", "_on_reset_neural"))
 	row.add_child(_button(row, "Hide panel", "_on_hide"))
 
 func _version_line() -> String:
-	var v := "payload 0.1.1"
+	var v := "payload 0.2.0"
 	if engine != null and engine.cfg != null:
 		v += " | game " + str(engine.cfg.get_flag("_game_version_cache", "?"))
 	return v
@@ -205,6 +208,11 @@ func _on_check_toggled(on: bool, key: String):
 			sw_p2.set_pressed_no_signal(true)
 	if key == "drive_p1" or key == "drive_p2":
 		_refresh_toggle()
+	if key == "neural" and agent != null:
+		# Apply immediately so the toggle works mid-session, not just next match.
+		agent.set_neural(on)
+		if lbl_status != null:
+			lbl_status.text = "neural network " + ("enabled" if on else "disabled")
 
 func _on_slider(value: float, key: String):
 	if cfg != null:
@@ -222,6 +230,12 @@ func _on_reset_adapt():
 		agent.adapt.reset()
 		if lbl_status != null:
 			lbl_status.text = "adaptive model reset"
+
+func _on_reset_neural():
+	if agent != null and agent.neural != null:
+		agent.neural.reset()
+		if lbl_status != null:
+			lbl_status.text = "neural network reset"
 
 func _on_hide():
 	panel_open = false

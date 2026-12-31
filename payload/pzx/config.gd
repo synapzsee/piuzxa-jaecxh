@@ -16,6 +16,10 @@ const DEFAULTS := {
 	"adaptivity": 0.5,
 	"show_menu": true,
 	"boot_ok": true,
+	# Online neural component (see neural.gd). On by default — it learns from
+	# every outcome and generalises to unseen/mod characters; toggle it off in
+	# the menu if you prefer the linear model + heuristics only.
+	"neural": true,
 }
 
 var data := {}
