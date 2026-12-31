@@ -38,15 +38,17 @@ fn main() {
             while i < args.len() {
                 match args[i].as_str() {
                     "--strategy" => {
-                        opts.strategy = Some(match args.get(i + 1).map(|s| s.as_str()) {
-                            Some("A") => patchcore::Strategy::StubReplace,
-                            Some("B") => patchcore::Strategy::GlobalInject,
-                            Some("C") => patchcore::Strategy::BootInject,
+                        let v = args.get(i + 1).map(|s| s.as_str()).unwrap_or("auto");
+                        opts.strategy = match v {
+                            "A" => Some(patchcore::Strategy::StubReplace),
+                            "B" => Some(patchcore::Strategy::GlobalInject),
+                            "C" => Some(patchcore::Strategy::BootInject),
+                            "auto" | "" => None,
                             _ => {
                                 eprintln!("bad strategy");
                                 std::process::exit(2);
                             }
-                        });
+                        };
                         i += 2;
                     }
                     "--no-movescan" => {
