@@ -6,7 +6,8 @@ fn usage() -> ! {
     eprintln!(
         "usage:\n  \
          patchcore-cli identify <apk>\n  \
-         patchcore-cli patch <apk> <out.apk> [--strategy A|B|C] [--no-movescan]"
+         patchcore-cli patch <apk> <out.apk> [--strategy A|B|C] [--no-movescan]\n  \
+         patchcore-cli modzip <out.zip>"
     );
     std::process::exit(2);
 }
@@ -131,6 +132,21 @@ fn main() {
                 "ok kept={} replaced={} added={} entries={} bytes={}",
                 stats.kept, stats.replaced, stats.added, stats.entries_out, stats.bytes_out
             );
+        }
+        "modzip" => {
+            // Mode-B packaging: emit the payload as a native mod zip for the
+            // game's own mod loader (user://mods on mobile).
+            if args.len() < 2 {
+                usage();
+            }
+            let bundle = patchcore::payload::bundle();
+            match patchcore::modzip::write_modzip(&bundle, Path::new(&args[1])) {
+                Ok(n) => println!("ok entries={} bytes={}", n, std::fs::metadata(&args[1]).map(|m| m.len()).unwrap_or(0)),
+                Err(e) => {
+                    eprintln!("modzip failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
         }
         _ => usage(),
     }

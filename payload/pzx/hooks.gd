@@ -19,11 +19,17 @@ func _real() -> bool:
 	return game != null and not game.is_ghost
 
 func ready():
+	if game == null:
+		return
+	if _real():
+		print("PZX: hooks ready game=", game)
 	var e = _pzx_engine()
 	if e != null:
 		e.on_hooks_ready(self)
 
 func game_started(match_data):
+	if _real():
+		print("PZX: hooks game_started real=True")
 	if _real():
 		var e = _pzx_engine()
 		if e != null:
@@ -43,11 +49,15 @@ func post_tick():
 		e.on_post_tick(game)
 
 func player_actionable(player):
+	if not _real():
+		return
 	var e = _pzx_engine()
 	if e != null:
 		e.on_player_actionable(player)
 
 func player_acted(player, action, data, extra):
+	if not _real():
+		return
 	var e = _pzx_engine()
 	if e != null:
 		e.on_player_acted(player, action, data, extra)

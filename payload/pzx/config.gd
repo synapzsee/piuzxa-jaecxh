@@ -15,7 +15,7 @@ const DEFAULTS := {
 	"reaction": 0.7,
 	"adaptivity": 0.5,
 	"show_menu": true,
-	"boot_ok": false,
+	"boot_ok": true,
 }
 
 var data := {}

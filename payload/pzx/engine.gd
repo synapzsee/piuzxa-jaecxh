@@ -8,7 +8,7 @@ extends Node
 # down with it.
 
 const TAG := "PZX"
-const PAYLOAD_VERSION := "0.1.0"
+const PAYLOAD_VERSION := "0.1.1"
 
 var cfg = null          # res://pzx/config.gd (Reference)
 var safety = null       # res://pzx/safety.gd (Reference)
@@ -43,7 +43,24 @@ func _boot():
 	# so the player can re-enable it manually.
 	if cfg.get_flag("agent_enabled", true) and not cfg.get_flag("boot_ok", true):
 		cfg.set_flag("agent_enabled", false)
-		auto_disabled_notice = "Auto-disabled after an unclean previous session. Re-enable in the PZX menu."
+		cfg.set_flag("boot_ok", true)
+		auto_disabled_notice = "Auto-disabled after an unclean previous session. Re-enable with the PZX switch."
+
+	# Debug-only switches are never carried across payload versions: a stored
+	# version that differs from this build clears them, so an old test config
+	# cannot leave autostart or verbose logging on for the user.
+	var stored_ver = cfg.get_flag("_payload_version_cache", "")
+	if String(stored_ver) != "" and String(stored_ver) != PAYLOAD_VERSION:
+		cfg.set_flag("debug_autostart", false)
+		cfg.set_flag("debug", false)
+		print(TAG, ": payload version changed (", stored_ver, " -> ", PAYLOAD_VERSION,
+			"); debug switches cleared")
+	cfg.set_flag("_payload_version_cache", PAYLOAD_VERSION)
+
+	# Debug sessions imply verbose logging: autostart was a deliberate test
+	# switch, so treat it as enabling debug output too.
+	if bool(cfg.get_flag("debug_autostart", false)):
+		cfg.set_flag("debug", true)
 
 	if cfg.get_flag("agent_enabled", true):
 		cfg.set_flag("boot_ok", false)
@@ -79,6 +96,68 @@ func _boot():
 func _confirm_boot():
 	if cfg != null:
 		cfg.set_flag("boot_ok", true)
+		print(TAG, ": boot confirmed")
+	if cfg != null and bool(cfg.get_flag("debug_autostart", false)):
+		call_deferred("_debug_autostart")
+
+func _debug_autostart():
+	if _debug():
+		print(TAG, ": DBG vp=", get_viewport().size, " win=", OS.window_size, " scr=", OS.get_screen_size())
+	yield(get_tree().create_timer(3.0), "timeout")
+	var main = get_tree().current_scene
+	print(TAG, ": DBG autostart main=", main)
+	if main == null or not main.has_method("_on_game_started"):
+		return
+	main.call("_on_game_started", true)
+	yield(get_tree().create_timer(1.5), "timeout")
+	var css = main.find_node("CharacterSelect", true, false)
+	if css == null:
+		print(TAG, ": DBG no CharacterSelect")
+		return
+	var btns = css.get("buttons")
+	print(TAG, ": DBG css buttons=", btns.size() if btns != null else -1)
+	if btns == null or btns.size() == 0:
+		return
+	var sc = css.get("selected_characters")
+	sc[1] = css.call("get_character_data", btns[0])
+	sc[2] = css.call("get_character_data", btns[1] if btns.size() > 1 else btns[0])
+	css.set("selected_characters", sc)
+	print(TAG, ": DBG selected=", sc)
+	var data = css.call("get_match_data")
+	print(TAG, ": DBG data=", data)
+	main.call("_on_match_ready", data)
+	print(TAG, ": DBG match requested")
+
+var _dbg_frame := 0
+
+func _process(_delta):
+	if _agent_active() and agent != null:
+		_sync_game()
+		agent.poll()
+	_dbg_frame += 1
+	if _dbg_frame % 30 == 0 and agent != null and _debug():
+		agent.write_status()
+
+func _debug() -> bool:
+	return cfg != null and bool(cfg.get_flag("debug", false))
+
+# Toggling the agent on mid-match (or starting a session with it off) means the
+# match_started hook already fired while we were inactive. Adopt the live real
+# game from Global.current_game so the agent can pick up the open turn.
+func _sync_game():
+	if agent == null:
+		return
+	if agent.game != null and is_instance_valid(agent.game):
+		return
+	var root = get_node_or_null("/root")
+	if root == null:
+		return
+	var gl = root.get_node_or_null("Global")
+	if gl == null:
+		return
+	var g = gl.get("current_game")
+	if g != null and typeof(g) == TYPE_OBJECT and is_instance_valid(g):
+		agent.on_game_started(g, null)
 
 func on_hooks_ready(hooks):
 	hooks_node = hooks
@@ -124,8 +203,10 @@ func _install_hooks():
 		print(TAG, ": hooks.gd missing — running without hook routing")
 		return
 	var ml = get_node_or_null("/root/ModLoader")
+	print(TAG, ": install hooks ext=", ext, " ml=", ml)
 	if ml != null and ml.has_method("installScriptExtension"):
 		ml.installScriptExtension("res://pzx/hooks.gd")
+		print(TAG, ": installScriptExtension called")
 	else:
 		# Same sequence the game's helper uses: force-compile, then take over.
 		ext.new()

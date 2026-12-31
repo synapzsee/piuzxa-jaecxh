@@ -58,7 +58,7 @@ func char_name(fighter) -> String:
 					if target != "" and path.ends_with(target.get_file()):
 						return String(key)
 	# Fallback: basename, applying the mod naming convention.
-	var display := path.get_file().get_basename()
+	var display = path.get_file().get_basename()
 	if display == "" and fighter != null:
 		display = String(fighter.name)
 	if "__" in display:
@@ -112,7 +112,10 @@ func describe(fighter, game_version: String) -> String:
 	var actions := actions_for(fighter, game_version)
 	var by_cat := {}
 	for a in actions:
-		by_cat.get_or_add(a.category, []).append(a.name)
+		var cat_key = String(a.category)
+		if not by_cat.has(cat_key):
+			by_cat[cat_key] = []
+		by_cat[cat_key].append(String(a.name))
 	var parts := []
 	for cat in by_cat:
 		parts.append(str(cat) + ": " + str(by_cat[cat].size()))

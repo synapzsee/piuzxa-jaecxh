@@ -35,7 +35,10 @@ var opp_last_action := ""
 var opp_last_ctx := {}
 var match_version := ""
 var logged_moves := false
+var logged_submits := 0
+var _dbg_last := -999
 var projectiles := []      # live projectile refs (opponent-owned)
+var _hp_seen := {}         # pid -> last observed opponent hp (hit tracking)
 
 var state_dur := {}        # state name -> {"count": int, "total": int, "max": int}
 var _st_key := {1: "", 2: ""}   # pid -> current state name
@@ -52,6 +55,7 @@ const OFFENSE_TOKENS := ["attack", "slash", "swipe", "kick", "punch", "blast", "
 # ---------------------------------------------------------------- lifecycle
 
 func on_game_started(g, match_data):
+	print(TAG, ": agent match start")
 	game = g
 	last_tick = -1
 	turn_player = 0
@@ -59,7 +63,9 @@ func on_game_started(g, match_data):
 	last_action = {}
 	last_action_ctx = {}
 	opp_last_action = ""
+	logged_submits = 0
 	projectiles = []
+	_hp_seen = {}
 	state_dur = {}
 	_st_key = {1: "", 2: ""}
 	_st_start = {1: 0, 2: 0}
@@ -102,6 +108,10 @@ func on_player_actionable(player):
 	var pid := _player_id(player)
 	if pid == 0:
 		return
+	if not _should_drive(pid):
+		print(TAG, ": actionable p", pid, " not driven")
+		return
+	print(TAG, ": actionable p", pid)
 	turn_player = pid
 	var opp = _field(player, "opponent", null)
 	var ctx := _context(player, opp)
@@ -159,19 +169,46 @@ func tick(g):
 	game = g
 	var t := int(_field(g, "current_tick", last_tick))
 	last_tick = t
+	_track_hp(g)
 	# Retry pending submissions until the panel accepts them.
-	if turn_player != 0 and pending.has(turn_player):
-		var p = pending[turn_player]
-		_submit(turn_player, String(p.action), p.data)
+	poll()
+	# Debug: periodic state snapshot while testing on device.
+	if t != _dbg_last and (t <= 0 or t % 120 == 0) and _debug():
+		_dbg_last = t
+		var a = _player(g, 1)
+		var b = _player(g, 2)
+		print(TAG, ": tick=", t, " paused=", _field(g, "game_paused", "?"),
+			" p1=", _state_name(a), " int=", _field(a, "state_interruptable", "?"),
+			" q=", _field(a, "queued_action", "?"), " hp=", _field(a, "hp", "?"),
+			" | p2=", _state_name(b), " int=", _field(b, "state_interruptable", "?"),
+			" q=", _field(b, "queued_action", "?"), " hp=", _field(b, "hp", "?"),
+			" pending=", pending.keys())
 	# Track opponent state durations for punish-window detection.
 	_track_states(g)
 	# Drop dead projectiles.
 	_prune_projectiles()
 
-func _track_states(g):
-	var now := OS.get_ticks_msec()
+func _track_hp(g):
+	# Cheap proxy for landed hits: opponent hp dropping while we hold the
+	# initiative counts as a hit for the adaptive layer's stats.
 	for pid in [1, 2]:
-		var f := _player(g, pid)
+		var me = _player(g, pid)
+		var opp = _player(g, (pid % 2) + 1)
+		if me == null or opp == null:
+			continue
+		var hp := int(_field(opp, "hp", -1))
+		var prev = _hp_seen.get(pid, hp)
+		_hp_seen[pid] = hp
+		if hp >= 0 and hp < prev and prev - hp >= 5 and last_action.has(pid):
+			var cls := _classify_name(String(last_action[pid]))
+			if cls == "offense":
+				stats.hits_landed = int(stats.get("hits_landed", 0)) + 1
+				_adapt_reward(String(last_action[pid]), last_action_ctx.get(pid, {}), 0.25)
+
+func _track_states(g):
+	var now := int(OS.get_ticks_msec())
+	for pid in [1, 2]:
+		var f = _player(g, pid)
 		if f == null:
 			continue
 		var cs = _call(f, "current_state", [])
@@ -220,6 +257,12 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary) -> Dictionary:
 				s += 1.2 + 1.6 * aggression
 			elif cls == "movement":
 				s += 0.4
+		elif threat == 0:
+			# Nothing incoming: prefer pressing offense over turtling.
+			if cls == "offense":
+				s += 0.3 * aggression
+			elif cls == "defense":
+				s -= 0.1
 		# Spacing sense: at range, prefer projectiles/heavy; up close, prefer
 		# fast attacks and throws over long whiffs.
 		var dist := int(ctx.get("dist", 300))
@@ -316,7 +359,7 @@ func _in_punish_window(opp) -> bool:
 	return cur > avg * 1.4
 
 func _is_slow_move(action: String) -> bool:
-	var st := state_dur.get(action, null)
+	var st = state_dur.get(action, null)
 	if st == null or typeof(st) != TYPE_DICTIONARY:
 		return false
 	var avg := float(st.get("total", 0)) / max(float(st.get("count", 0)), 1.0)
@@ -370,24 +413,147 @@ func _queue(pid: int, action: String, data, ctx: Dictionary):
 	last_action[pid] = action
 	last_action_ctx[pid] = ctx
 	stats.turns = int(stats.get("turns", 0)) + 1
-	_submit(pid, action, data)
+
+# Called every frame by the engine node while the agent is active. Lets a
+# queued action wait for the UI panel to open (it does so a frame after the
+# actionable hook) without depending on simulation ticks, which are paused
+# while the game waits for input.
+var _poll_n := 0
+var _status_msec := 0
+
+# Debug telemetry: a snapshot in user://pzx/status.json, flushed on close, so
+# device runs can be inspected without relying on buffered stdout logs.
+func write_status():
+	var now := int(OS.get_ticks_msec())
+	if now - _status_msec < 500:
+		return
+	_status_msec = now
+	var g = game
+	var a = null
+	var b = null
+	if g != null:
+		a = _player(g, 1)
+		b = _player(g, 2)
+	var d = {
+		"msec": now,
+		"game": g != null,
+		"tick": _field(g, "current_tick", -1) if g != null else -1,
+		"paused": _field(g, "game_paused", null),
+		"p1t": _field(g, "p1_turn", null),
+		"p2t": _field(g, "p2_turn", null),
+		"wait": _call(g, "is_waiting_on_player", []),
+		"p1": _state_name(a), "p1_int": _field(a, "state_interruptable", null),
+		"p1_q": _field(a, "queued_action", null), "p1_hp": _field(a, "hp", null),
+		"p2": _state_name(b), "p2_int": _field(b, "state_interruptable", null),
+		"p2_q": _field(b, "queued_action", null), "p2_hp": _field(b, "hp", null),
+		"pending": pending.keys(),
+		"turns": int(stats.get("turns", 0)),
+		"submitted": int(stats.get("submitted", 0)),
+		"hits": int(stats.get("hits_landed", 0)),
+		"adapt_count": adapt.total_count if adapt != null else 0,
+		"adapt_weights": adapt.weights.size() if adapt != null else 0,
+		"last": last_action.duplicate(),
+		"poll_n": _poll_n,
+	}
+	var f = File.new()
+	if f.open("user://pzx/status.json", File.WRITE) == OK:
+		f.store_string(JSON.print(d))
+		f.close()
+
+func _debug() -> bool:
+	return cfg != null and bool(cfg.get_flag("debug", false))
+
+func poll():
+	_poll_n += 1
+	if _poll_n % 180 == 0 and game != null and _debug():
+		var a = _player(game, 1)
+		var b = _player(game, 2)
+		print(TAG, ": POLL tick=", _field(game, "current_tick", "?"),
+			" paused=", _field(game, "game_paused", "?"),
+			" p1t=", _field(game, "p1_turn", "?"), " p2t=", _field(game, "p2_turn", "?"),
+			" wait=", _call(game, "is_waiting_on_player", []),
+			" p1=", _state_name(a), " int=", _field(a, "state_interruptable", "?"),
+			" q=", _field(a, "queued_action", "?"),
+			" | p2=", _state_name(b), " int=", _field(b, "state_interruptable", "?"),
+			" q=", _field(b, "queued_action", "?"),
+			" panels=", _field(_network(), "action_button_panels", "?"))
+	# Recover turns opened while the agent was toggled off (or any turn whose
+	# actionable hook was missed): if the game is waiting on a driven player
+	# who has no pending pick and no queued action, decide now.
+	_resume_waiting()
+	if pending.empty():
+		return
+	# The game opens P1's turn and then P2's turn on the following physics
+	# frame; the P2 branch re-arms P1's state_interruptable. Wait until both
+	# turn flags are set before committing, or an early P1 submit is undone.
+	if game != null:
+		if not (bool(_field(game, "p1_turn", true)) and bool(_field(game, "p2_turn", true))):
+			return
+	for pid in pending.keys():
+		var p = pending.get(pid, null)
+		if p == null:
+			continue
+		if _submit(int(pid), String(p.action), p.data):
+			continue
+		# Panel missing entirely (UI not initialized?) -> fallback once stale.
+		if _panel(int(pid)) == null and int(OS.get_ticks_msec()) - int(p.ts) > 500:
+			var f = _player(game, int(pid))
+			if f != null and f.has_method("on_action_selected"):
+				f.callv("on_action_selected", [String(p.action), p.data, null])
+				stats.submitted = int(stats.get("submitted", 0)) + 1
+				if logged_submits < 12:
+					logged_submits += 1
+					print(TAG, ": submit(fallback) p", pid, " -> ", p.action)
+
+func _resume_waiting():
+	if game == null:
+		return
+	if not bool(_call(game, "is_waiting_on_player", [])):
+		return
+	if not bool(_field(game, "game_paused", false)):
+		return
+	if not (bool(_field(game, "p1_turn", false)) and bool(_field(game, "p2_turn", false))):
+		return
+	for pid in [1, 2]:
+		if pending.has(pid) or not _should_drive(pid):
+			continue
+		var f = _player(game, pid)
+		if f == null:
+			continue
+		if not bool(_field(f, "state_interruptable", false)):
+			continue
+		if _field(f, "queued_action", null) != null:
+			continue
+		on_player_actionable(f)
 
 func _submit(pid: int, action: String, data) -> bool:
 	var panel = _panel(pid)
-	if panel != null and panel.has_method("on_action_submitted"):
-		panel.call("on_action_submitted", [action, data])
+	if panel != null:
+		if not panel.has_method("on_action_submitted"):
+			return false
+		# Panel exists but the UI has not opened it yet — stay pending and
+		# retry from tick() once it is active, so the normal UI path runs.
+		if not bool(_field(panel, "active", true)):
+			return false
+		panel.callv("on_action_submitted", [action, data])
 		stats.submitted = int(stats.get("submitted", 0)) + 1
+		if logged_submits < 12:
+			logged_submits += 1
+			print(TAG, ": submit p", pid, " -> ", action, " data=", data)
 		return true
-	# Fallback: direct sim-side commit (same call the game uses on forfeit).
-	var f := _player(game, pid)
+	# Fallback: direct fighter commit (same slot the panel signal feeds).
+	var f = _player(game, pid)
 	if f != null and f.has_method("on_action_selected"):
-		f.call("on_action_selected", [action, data, null])
+		f.callv("on_action_selected", [action, data, null])
 		stats.submitted = int(stats.get("submitted", 0)) + 1
+		if logged_submits < 12:
+			logged_submits += 1
+			print(TAG, ": submit(fallback) p", pid, " -> ", action)
 		return true
 	return false
 
 func _panel(pid: int):
-	var net := _network()
+	var net = _network()
 	if net == null:
 		return null
 	var panels = _field(net, "action_button_panels", null)
@@ -402,7 +568,7 @@ func _should_drive(pid: int) -> bool:
 		return false
 	if pid == 2 and not bool(cfg.get_flag("drive_p2", true)):
 		return false
-	var net := _network()
+	var net = _network()
 	if net != null and bool(_field(net, "multiplayer_active", false)):
 		var mine := int(_field(net, "player_id", 1))
 		return pid == mine
@@ -432,13 +598,21 @@ func _resolve_parry(parrier, attacker):
 		_adapt_reward(String(last_action[pid]), last_action_ctx.get(pid, {}), -0.6)
 		stats.exchanges_lost = int(stats.get("exchanges_lost", 0)) + 1
 
+func _state_name(f) -> String:
+	if f == null:
+		return "-"
+	var cs = _call(f, "current_state", [])
+	if cs != null and typeof(cs) == TYPE_OBJECT:
+		return String(_field(cs, "name", "?"))
+	return "?"
+
 func _player(g, id: int):
 	if g == null or not g.has_method("get_player"):
 		return null
-	return g.call("get_player", [id])
+	return g.callv("get_player", [id])
 
 func _player_id(fighter) -> int:
-	var net := _network()
+	var net = _network()
 	if net != null:
 		var objs = _field(net, "player_objects", null)
 		if typeof(objs) == TYPE_DICTIONARY:
@@ -452,17 +626,27 @@ func _player_id(fighter) -> int:
 			return 2
 	return 0
 
-func _network():
-	var root = Engine.get_main_loop()
-	if root == null or typeof(root) != TYPE_OBJECT:
+func _tree_root():
+	var ml = Engine.get_main_loop()
+	if ml == null or typeof(ml) != TYPE_OBJECT:
 		return null
-	return root.get_node_or_null("/root/Network")
+	if ml.has_method("get_root"):
+		return ml.call("get_root")
+	if ml is Node:
+		return ml
+	return null
+
+func _network():
+	var root = _tree_root()
+	if root == null:
+		return null
+	return root.get_node_or_null("Network")
 
 func _game_version() -> String:
-	var root = Engine.get_main_loop()
-	if root == null or typeof(root) != TYPE_OBJECT:
+	var root = _tree_root()
+	if root == null:
 		return "?"
-	var gl = root.get_node_or_null("/root/Global")
+	var gl = root.get_node_or_null("Global")
 	if gl == null:
 		return "?"
 	return str(_field(gl, "VERSION", "?")) + str(_field(gl, "HOTFIX", ""))
@@ -508,7 +692,9 @@ func _is_throw_like(a: Dictionary) -> bool:
 
 func _is_super_like(a: Dictionary) -> bool:
 	var lower := String(a.get("name", "")).to_lower()
-	return "super" in lower or "burst" in lower or "ultimate" in lower
+	if "burst" in lower:
+		return false
+	return "super" in lower or "ultimate" in lower
 
 func _prune_projectiles():
 	var alive := []
@@ -521,7 +707,7 @@ func _log_moves():
 	if movedb == null or game == null:
 		return
 	for pid in [1, 2]:
-		var f := _player(game, pid)
+		var f = _player(game, pid)
 		if f != null:
 			print(TAG, ": moves[", pid, "] ", movedb.describe(f, match_version))
 
