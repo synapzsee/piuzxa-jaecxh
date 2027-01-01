@@ -99,24 +99,52 @@ var _cog_script = null       # cogparams.gd script (canonical cognitive params)
 var _conv := {}
 # The hit that could still be followed up (for conversion credit assignment).
 var _conv_pending := {}      # pid -> {"action": String, "tick": int}
-# Movement outcome learning: pid -> action -> {"ddist": EMA, "dalign": EMA, "n": int}
-# (what a movement actually did to our spacing, learned from observed outcomes).
-var _move_effect := {}
 # Recent damage taken per seat (tick, amount) — the "being comboed" signal.
 var _dmg_recent := {}        # pid -> Array of [tick, dmg]
 # Utility/escape tracking: last candidate utility names per seat (availability
 # diffing), and last-used tick per utility action (spend recency).
 var _last_cand_util := {}    # pid -> Array of utility action names
 var _util_last_used := {}    # pid -> action -> tick
-# Movement outcome watch: pid -> {"action", "tick", "dist0", "align0", "cog"}
-# (set at commit, evaluated a few ticks later in tick()).
-var _move_watch := {}
+# Pending effect evaluation: pid -> snapshot dict (set at commit, measured a
+# few ticks later in tick()). Replaces the old movement-only watch — every
+# action's real effect (displacement, resources, damage) is observed.
+var _pending_eval := {}
 # Last defensive kind chosen per seat under threat (counter-shift metric).
 var _last_def_kind := {}
 # Match metrics (per seat, event-log based; analysed at match end).
 var _metrics := {}
 # Last turn's scored candidates (diagnostics hook; cheap, always updated).
 var _last_scores := []
+
+# --- v0.7.1 universal-discovery + trajectory state ------------------------
+# Learned per-action EFFECTS from observed state deltas (works for any mod:
+# what an action DOES is measured, never assumed from its type/name):
+#   pid -> char -> action -> {n, dx, dy, ddist, disp, dmeter, dsupers, dhp_dealt, dhp_taken}
+var _action_effects := {}
+# Pre-commit fighter snapshots for effect measurement: pid -> Dictionary.
+var _commit_snap := {}
+# Vertical position history per seat (px, one sample per sim tick).
+var _y_hist := {}
+# Observed airborne vy deltas per seat (gravity estimation feed).
+var _grav_deltas := {}
+# Last airborne vy per seat (for delta sampling).
+var _last_air_vy := {}
+# Per (char, action) data-widget inventory cache: has_8way, has_slider, ...
+# Introspected once per action per match (scene walks are not free).
+var _widget_cache := {}
+# Per-turn decision latency: samples ring buffer + aggregates (usec).
+var _lat_n := 0
+var _lat_sum := 0
+var _lat_max := 0
+var _lat_ring := []
+# Per-seat non-event counters (cap turns, skipped actions, defaulted params).
+var _seat_counters := {}
+# Combo chain tracking: pid -> {"len": int, "tick": int, "last": String}.
+var _chain := {}
+# Turn index per seat (for opening-turn diagnostics).
+var _seat_turn := {}
+# Trajectory script (static helpers).
+var _traj_script = null
 
 # Humanizer: variable "deliberation" delay so submissions don't look instant.
 # Grounded in how long a person actually takes to weigh options in a fighting
@@ -178,13 +206,28 @@ func on_game_started(g, match_data):
 	}
 	_conv = {}
 	_conv_pending = {}
-	_move_effect = {}
-	_move_watch = {}
+	_pending_eval = {}
 	_last_def_kind = {1: "", 2: ""}
 	_dmg_recent = {1: [], 2: []}
 	_last_cand_util = {1: [], 2: []}
 	_util_last_used = {1: {}, 2: {}}
 	_metrics = _blank_metrics()
+	_action_effects = {}
+	_commit_snap = {}
+	_y_hist = {}
+	_grav_deltas = {}
+	_last_air_vy = {}
+	_widget_cache = {}
+	_lat_n = 0
+	_lat_sum = 0
+	_lat_max = 0
+	_lat_ring = []
+	_seat_counters = {
+		1: {"cap_turns": 0, "skipped": 0, "param_defaulted": 0, "max_supers": 0},
+		2: {"cap_turns": 0, "skipped": 0, "param_defaulted": 0, "max_supers": 0},
+	}
+	_seat_turn = {1: 0, 2: 0}
+	_chain = {}
 	if adapt == null:
 		var a = load("res://pzx/adapt.gd")
 		if a != null:
@@ -210,6 +253,10 @@ func on_game_started(g, match_data):
 	if engine != null and engine.cfg != null:
 		engine.cfg.set_flag("_game_version_cache", match_version)
 	_build_move_knowledge()
+	# Warm the lazily-loaded scripts NOW (v0.7.1 latency budget): first-turn
+	# script loads used to spike the decision latency; match start absorbs them.
+	_traj_get()
+	_cog_params()
 	if not logged_moves:
 		logged_moves = true
 		_log_moves()
@@ -375,6 +422,12 @@ func on_game_ended(g, winner):
 	if enemy != null:
 		enemy.dirty = true
 		enemy.save_state()
+	# Flush open combo chains before the metrics write (v0.7.1).
+	for cpid in [1, 2]:
+		var chf = _chain.get(cpid, null)
+		if typeof(chf) == TYPE_DICTIONARY and int(chf.get("len", 0)) >= 2:
+			_metric_event(cpid, "combo", String(chf.get("last", "")), int(chf.get("len", 0)))
+	_chain = {}
 	# Persist the match's diagnostic analysis (early vs late windows, entropy,
 	# divergence, waste/whiff/conversion rates) for text inspection.
 	_write_match_metrics()
@@ -407,6 +460,15 @@ func on_player_actionable(player):
 	if _game_over(game):
 		return
 	turn_player = pid
+	# Observed super ceiling per seat (overflow-discipline reference, v0.7.1).
+	var sup_now := int(_field(player, "supers_available", 0))
+	var sc_m = _seat_counters.get(pid, null)
+	if typeof(sc_m) == TYPE_DICTIONARY:
+		if sup_now > int(sc_m.get("max_supers", 0)):
+			sc_m["max_supers"] = sup_now
+		if sup_now >= int(sc_m.get("max_supers", 0)) and sup_now >= 3:
+			sc_m["cap_turns"] = int(sc_m.get("cap_turns", 0)) + 1
+	var t_dec0 := OS.get_ticks_usec()
 	var opp = _field(player, "opponent", null)
 	var ctx := _context(player, opp)
 	# GPACA cycle: fill the workspace, then propose / arbitrate / shield below.
@@ -432,24 +494,41 @@ func on_player_actionable(player):
 				ulu[String(pu)] = tick_now
 	_last_cand_util[pid] = cur_utils
 	if actions.empty():
+		_latency_record(OS.get_ticks_usec() - t_dec0)
 		_queue(pid, "Continue", null, ctx, {}, null, null)
 		return
 	var best = _pick_best(actions, player, opp, ctx)
+	_latency_record(OS.get_ticks_usec() - t_dec0)
 	if best == null:
 		_queue(pid, "Continue", null, ctx, {}, null, null)
 		return
 	var plan = _plan_for(best, ctx, player, opp)
 	_queue(pid, String(best.name), _data_for(best, plan), ctx, best.get("props", {}), plan, best)
 
+# Per-turn decision latency telemetry (v0.7.1): running aggregates plus a
+# 256-sample ring for the p95 in the match analysis. Bounded memory, no cost.
+func _latency_record(usec: int):
+	_lat_n += 1
+	_lat_sum += usec
+	if usec > _lat_max:
+		_lat_max = usec
+	_lat_ring.append(usec)
+	if _lat_ring.size() > 256:
+		_lat_ring.remove(0)
+
 func on_player_acted(player, action, data, extra):
 	var pid := _player_id(player)
 	if pid == 0:
 		return
 	var feas_at := 0.75
+	var aimchk_at: Dictionary = {}
+	var race_at := 0.0
 	if pending.has(pid):
 		var pnd = pending.get(pid, null)
 		if typeof(pnd) == TYPE_DICTIONARY:
 			feas_at = float(pnd.get("feas", 0.75))
+			aimchk_at = pnd.get("aimchk", {}) if typeof(pnd.get("aimchk", {})) == TYPE_DICTIONARY else {}
+			race_at = float(pnd.get("race_risk", 0.0))
 		pending.erase(pid)
 	if turn_player == pid:
 		turn_player = 0
@@ -466,7 +545,7 @@ func on_player_acted(player, action, data, extra):
 	var other := (pid % 2) + 1
 	# Every pick is an observation of the opponent for the other seat's model.
 	_observe_opponent(other, pid, act, ctx_actor, props)
-	_track_my_commit(pid, act, ctx_actor, props, feas_at)
+	_track_my_commit(pid, act, ctx_actor, props, feas_at, aimchk_at, race_at)
 
 func on_combat_event(kind: String, a, b):
 	match kind:
@@ -517,48 +596,78 @@ func tick(g):
 	_decay_momentum()
 	# Drop dead projectiles.
 	_prune_projectiles()
-	# Score pending movement outcomes (mobility learning, v0.7.0).
-	_evaluate_move_watch(g)
+	# Measure pending action effects (universal capability discovery, v0.7.1).
+	_evaluate_pending(g)
 
-# A few ticks after a movement commit, measure where it actually landed us and
-# fold the spacing delta into that move's outcome model (EMA). This is how the
-# agent learns what each movement DOES to its spacing without ever guessing
-# directions from names.
-func _evaluate_move_watch(g):
-	if _move_watch.empty():
+# A few ticks after ANY commit, measure what it actually did — displacement,
+# meter/super changes, damage dealt and taken — and fold the deltas into the
+# per-action effect model (EMA). This is the universal capability discovery:
+# what an action IS is measured from state deltas, so modded dashes,
+# teleports, stance shifts and custom resource moves are understood exactly
+# like vanilla ones — no names, no types, no assumptions.
+func _evaluate_pending(g):
+	if _pending_eval.empty():
 		return
-	for pid in _move_watch.keys().duplicate():
-		var w = _move_watch.get(pid, null)
-		if w == null or typeof(w) != TYPE_DICTIONARY:
-			_move_watch.erase(pid)
+	for pid in _pending_eval.keys().duplicate():
+		var pe = _pending_eval.get(pid, null)
+		if pe == null or typeof(pe) != TYPE_DICTIONARY:
+			_pending_eval.erase(pid)
 			continue
 		var t_now := int(_field(g, "current_tick", 0))
-		if t_now - int(w.get("tick", 0)) < 8:
+		if t_now - int(pe.get("tick", 0)) < 8:
 			continue
-		_move_watch.erase(pid)
+		_pending_eval.erase(pid)
 		var f = _player(g, pid)
+		if f == null:
+			continue
 		var o = _player(g, (pid % 2) + 1)
 		var fp2 = _call(f, "get_pos", [])
-		var op2 = _call(o, "get_pos", [])
-		if fp2 == null or op2 == null or typeof(fp2) != TYPE_VECTOR2 or typeof(op2) != TYPE_VECTOR2:
+		if fp2 == null or typeof(fp2) != TYPE_VECTOR2:
 			continue
-		var d_new := int(abs(fp2.x - op2.x))
-		var d0 := int(w.get("dist0", 0))
-		var a0 := float(w.get("align0", 0.0))
-		var a1 := _spacing_align(w.get("cog", {}), d_new)
-		var me = _move_effect.get(pid, null)
-		if typeof(me) != TYPE_DICTIONARY:
-			me = {}
-			_move_effect[pid] = me
-		var nm := String(w.get("action", ""))
-		var e2 = me.get(nm, null)
+		var dx := float(fp2.x) - float(pe.get("x", float(fp2.x)))
+		var dy := float(fp2.y) - float(pe.get("y", float(fp2.y)))
+		var hp_now := int(_field(f, "hp", int(pe.get("hp", 0))))
+		var meter_now := int(_field(f, "super_meter", int(pe.get("meter", 0))))
+		var supers_now := int(_field(f, "supers_available", int(pe.get("supers", 0))))
+		var opp_hp_now := int(_field(o, "hp", int(pe.get("opp_hp", 0))))
+		var dhp_dealt := int(pe.get("opp_hp", opp_hp_now)) - opp_hp_now
+		var dhp_taken := int(pe.get("hp", hp_now)) - hp_now
+		var dmeter := meter_now - int(pe.get("meter", meter_now))
+		var dsupers := supers_now - int(pe.get("supers", supers_now))
+		var per = _action_effects.get(pid, null)
+		if typeof(per) != TYPE_DICTIONARY:
+			per = {}
+			_action_effects[pid] = per
+		var nm := String(pe.get("action", ""))
+		var e2 = per.get(nm, null)
 		if typeof(e2) != TYPE_DICTIONARY:
-			e2 = {"n": 0, "dalign": 0.0, "ddist": 0.0}
-			me[nm] = e2
+			e2 = {"n": 0, "dx": 0.0, "dy": 0.0, "disp": 0.0, "dmeter": 0.0,
+				"dsupers": 0.0, "dhp_dealt": 0.0, "dhp_taken": 0.0}
+			per[nm] = e2
 		var alpha := 0.35
-		e2["dalign"] = float(e2.get("dalign", 0.0)) * (1.0 - alpha) + (a1 - a0) * alpha
-		e2["ddist"] = float(e2.get("ddist", 0.0)) * (1.0 - alpha) + float(d_new - d0) * alpha
+		e2["dx"] = float(e2.get("dx", 0.0)) * (1.0 - alpha) + dx * alpha
+		e2["dy"] = float(e2.get("dy", 0.0)) * (1.0 - alpha) + dy * alpha
+		e2["disp"] = float(e2.get("disp", 0.0)) * (1.0 - alpha) + (abs(dx) + abs(dy)) * alpha
+		e2["dmeter"] = float(e2.get("dmeter", 0.0)) * (1.0 - alpha) + float(dmeter) * alpha
+		e2["dsupers"] = float(e2.get("dsupers", 0.0)) * (1.0 - alpha) + float(dsupers) * alpha
+		e2["dhp_dealt"] = float(e2.get("dhp_dealt", 0.0)) * (1.0 - alpha) + float(dhp_dealt) * alpha
+		e2["dhp_taken"] = float(e2.get("dhp_taken", 0.0)) * (1.0 - alpha) + float(dhp_taken) * alpha
 		e2["n"] = int(e2.get("n", 0)) + 1
+		# Movement metric: distance change caused by a repositioning action.
+		if String(pe.get("cls", "")) == "movement":
+			_metric_event(pid, "meval", nm, int(dx))
+
+# Learned effect lookup for an action (zeroed when unobserved).
+func _effect_delta(pid: int, action: String) -> Dictionary:
+	var blank := {"n": 0, "dx": 0.0, "dy": 0.0, "disp": 0.0, "dmeter": 0.0,
+		"dsupers": 0.0, "dhp_dealt": 0.0, "dhp_taken": 0.0}
+	var per = _action_effects.get(pid, null)
+	if typeof(per) != TYPE_DICTIONARY:
+		return blank
+	var e = per.get(String(action), null)
+	if typeof(e) != TYPE_DICTIONARY:
+		return blank
+	return e
 
 # Record recent horizontal position so we can tell when we are standing around.
 func _track_position(g):
@@ -574,6 +683,32 @@ func _track_position(g):
 		if hist.size() > 120:
 			hist = hist.slice(hist.size() - 120, hist.size())
 		_pos_hist[pid] = hist
+		# v0.7.1: vertical history + gravity estimation feed. While airborne,
+		# the change in per-tick vertical speed IS the gravity — learned from
+		# observation, never assumed, so any mod's physics get modelled.
+		var yhist = _y_hist.get(pid, null)
+		if typeof(yhist) != TYPE_ARRAY:
+			yhist = []
+		yhist.append(float(p.y))
+		if yhist.size() > 120:
+			yhist = yhist.slice(yhist.size() - 120, yhist.size())
+		_y_hist[pid] = yhist
+		var grounded = _call(f, "is_grounded", [])
+		if grounded != null and not bool(grounded):
+			if yhist.size() >= 2:
+				var dy = float(yhist[yhist.size() - 1]) - float(yhist[yhist.size() - 2])
+				var last_dy = _last_air_vy.get(pid, null)
+				if last_dy != null:
+					var gd = _grav_deltas.get(pid, null)
+					if typeof(gd) != TYPE_ARRAY:
+						gd = []
+						_grav_deltas[pid] = gd
+					gd.append(dy - float(last_dy))
+					while gd.size() > 60:
+						gd.remove(0)
+				_last_air_vy[pid] = dy
+		else:
+			_last_air_vy.erase(pid)
 		if hist.size() >= 40:
 			var mn := float(hist[0])
 			var mx := float(hist[0])
@@ -629,6 +764,13 @@ func _classify_props(action: String, props) -> String:
 		var title_low := String(props.get("title", "")).to_lower()
 		if lower == "defensiveburst" or title_low == "burst" \
 				or bool(props.get("is_brace", false)) or int(props.get("counter_type", -1)) >= 0:
+			return "defense"
+		# v0.7.1: defensive IDENTITY beats the action-type enum. States that
+		# are recognizably defensive tools (block/parry/push/roll/getup/burst
+		# shapes, including super-typed parries like a ParrySuper) are defense —
+		# classifying them by their raw type let defensive supers earn
+		# aggression bonuses and get spent at zero threat.
+		if _defense_kind(String(action), props) != "":
 			return "defense"
 	if mtype == 4:
 		return "defense"
@@ -708,7 +850,8 @@ func _observe_opponent(observer: int, actor: int, act: String, ctx_actor, props:
 			"is_projectile": bool(props.get("projectile", false)),
 		}
 
-func _track_my_commit(pid: int, act: String, ctx: Dictionary, props: Dictionary, feas: float = 0.75):
+func _track_my_commit(pid: int, act: String, ctx: Dictionary, props: Dictionary,
+		feas: float = 0.75, aimchk: Dictionary = {}, race_risk: float = 0.0):
 	var prev = _pending_my.get(pid, null)
 	if typeof(prev) == TYPE_DICTIONARY:
 		if not bool(prev.get("resolved", false)):
@@ -728,6 +871,8 @@ func _track_my_commit(pid: int, act: String, ctx: Dictionary, props: Dictionary,
 			"resolved": false, "key": _opp_key(pid),
 			"is_projectile": bool(props.get("projectile", false)),
 			"feas": feas,
+			"aimchk": aimchk,
+			"race_risk": race_risk,
 		}
 
 # Resolve our pending offensive action (not for hits: damage carries the amount).
@@ -767,6 +912,16 @@ func _finish_pending_my(pid: int, outcome: String, forced = null):
 		var feas_at := float(item.get("feas", 0.75))
 		if feas_at >= 0.55:
 			_metric_event(pid, "unforced_whiff", act)
+		# Attribution (v0.7.1): why did it miss? Elevation mismatch, wrong
+		# direction, or losing the simultaneous-turn frame race.
+		var achk2 = item.get("aimchk", null)
+		if typeof(achk2) == TYPE_DICTIONARY:
+			if float(achk2.get("elev_gap", -999.0)) > 0.0:
+				_metric_event(pid, "elev_miss", act)
+			if bool(achk2.get("wrong_dir", false)):
+				_metric_event(pid, "wrong_dir", act)
+		if float(item.get("race_risk", 0.0)) >= 0.3:
+			_metric_event(pid, "late_arrival", act)
 	elif outcome == "blocked":
 		_adapt_reward(act, ctx, -0.4, pid)
 		if learner != null:
@@ -893,6 +1048,18 @@ func _on_damage_dealt(attacker_pid: int, victim_pid: int, dmg: int, g, t: int):
 		_conv_pending[attacker_pid] = {"action": act, "tick": now_t}
 		_metric_event(attacker_pid, "hit", act)
 		_metric_event(attacker_pid, "dmg", act, int(dmg))
+		# Combo chain tracking (v0.7.1): consecutive hits inside the window.
+		var chain = _chain.get(attacker_pid, null)
+		if typeof(chain) != TYPE_DICTIONARY or now_t - int(chain.get("tick", 0)) > 45:
+			if typeof(chain) == TYPE_DICTIONARY and int(chain.get("len", 0)) >= 2:
+				_metric_event(attacker_pid, "combo", String(chain.get("last", "")),
+						int(chain.get("len", 0)))
+			chain = {"len": 1, "tick": now_t, "last": act}
+		else:
+			chain["len"] = int(chain.get("len", 0)) + 1
+			chain["tick"] = now_t
+			chain["last"] = act
+		_chain[attacker_pid] = chain
 		var dmg_ratio := float(dmg) / 180.0
 		if dmg_ratio > 1.6:
 			dmg_ratio = 1.6
@@ -1024,16 +1191,169 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary):
 	var pred_pressure := 0.0
 	if enemy != null and key != "" and pred_action != "":
 		pred_pressure = float(enemy.tactic_pressure(key, pred_action))
+	# Frame-race reference (v0.7.1): the predicted incoming action when it is
+	# an attack, otherwise the opponent's fastest reachable offense. This is
+	# the "who connects FIRST" yardstick for simultaneous turns.
+	var race_props: Dictionary = {}
+	if not threat_props.empty():
+		var rtp := int(threat_props.get("type", -1))
+		if rtp >= 1 and rtp <= 3 and int(threat_props.get("damage", 0)) > 0:
+			race_props = threat_props
+	if race_props.empty() and int(fast_off.get("startup", 9999)) < 9999:
+		race_props = {
+			"startup": int(fast_off.get("startup", 0)),
+			"reach": int(fast_off.get("reach", 0)),
+			"projectile": bool(fast_off.get("proj", false)),
+		}
+	# Our own fastest offense reach (for follow-up-from-new-position checks).
+	var my_fast_reach := 0
+	var my_props_pid = last_move_props.get(pid, {})
+	if typeof(my_props_pid) == TYPE_DICTIONARY:
+		for omn in my_props_pid:
+			var op = my_props_pid[omn]
+			if typeof(op) != TYPE_DICTIONARY:
+				continue
+			var ot := int(op.get("type", -1))
+			if ot < 1 or ot > 3 or int(op.get("damage", 0)) <= 0:
+				continue
+			if bool(op.get("projectile", false)):
+				my_fast_reach = 9999
+				continue
+			var orr := int(op.get("reach", 0))
+			if orr > my_fast_reach:
+				my_fast_reach = orr
+	# Candidate pruning for giant mod movesets (v0.7.1): when the list is
+	# oversized, a cheap pre-pass keeps the most promising candidates while
+	# guaranteeing class diversity (movement/defense/utility are never pruned
+	# into oblivion by a wall of attacks). Bounded and deterministic.
+	var work := actions
+	if actions.size() > 48:
+		var cheap := []
+		for a0 in actions:
+			var p0: Dictionary = a0.get("props", {})
+			var c0 := _classify_cand(a0)
+			var q := 0.0
+			if c0 == "offense":
+				# Feasibility is computed once per candidate per turn and
+				# cached on the candidate dict (v0.7.1 latency budget).
+				var fq := _feasibility(a0, ctx)
+				a0["_feas_c"] = fq
+				q = fq * 0.5 + float(p0.get("damage", 0)) / 200.0
+			elif c0 == "movement":
+				q = 0.35
+			elif c0 == "defense":
+				q = 0.3
+			if _escape_utility(a0):
+				q += 0.1
+			cheap.append({"cand": a0, "q": q})
+		cheap.sort_custom(self, "_sort_q_desc")
+		var kept := []
+		var per_class := {"offense": 0, "movement": 0, "defense": 0}
+		for row in cheap:
+			if kept.size() >= 48:
+				break
+			var cc := _classify_cand(row.cand)
+			if per_class.has(cc) and int(per_class[cc]) >= 16:
+				continue
+			if per_class.has(cc):
+				per_class[cc] = int(per_class[cc]) + 1
+			kept.append(row.cand)
+		# Top-ups for classes the cap starved.
+		for row in cheap:
+			if kept.size() >= 56:
+				break
+			var cc2 := _classify_cand(row.cand)
+			var already := false
+			for k2 in kept:
+				if k2 == row.cand:
+					already = true
+					break
+			if not already:
+				kept.append(row.cand)
+		work = kept
+	# Offense-feasibility ceiling over ALL candidates (not just kept ones):
+	# when no attack can credibly connect, movement/setup must outscore them.
+	var best_off_feas := 0.0
+	for a1 in actions:
+		if _classify_cand(a1) == "offense":
+			var f1 := float(a1.get("_feas_c", -1.0))
+			if f1 < 0.0:
+				f1 = _feasibility(a1, ctx)
+				a1["_feas_c"] = f1
+			if f1 > best_off_feas:
+				best_off_feas = f1
+	# Movement-availability counter (v0.7.1): how many repositioning options
+	# were actually on the table this turn — compared against movement commits
+	# in the metrics, this separates "never offered" from "outscored".
+	var move_c := 0
+	for a2 in work:
+		if _classify_cand(a2) == "movement":
+			move_c += 1
+	var sc_mc = _seat_counters.get(pid, null)
+	if typeof(sc_mc) == TYPE_DICTIONARY:
+		sc_mc["move_cands"] = int(sc_mc.get("move_cands", 0)) + move_c
 	var scored := []
 	var best_score := -1e9
-	for a in actions:
+	for a in work:
 		var s := 0.0
 		var nm := String(a.get("name", ""))
 		var cls := _classify_cand(a)
 		var props: Dictionary = a.get("props", {})
-		# Per-candidate precomputes (v0.7.0).
-		var feas := _feasibility(a, ctx) if cls == "offense" else 1.0
+		# Per-candidate precomputes (v0.7.0). Feasibility reads the per-turn
+		# cache when present (v0.7.1 latency budget).
+		var feas := 1.0
+		if cls == "offense":
+			feas = float(a.get("_feas_c", -1.0))
+			if feas < 0.0:
+				feas = _feasibility(a, ctx)
+				a["_feas_c"] = feas
 		var is_util := _escape_utility(a)
+		# v0.7.1: damage-less "attack"-typed candidates (mod dashes/teleports/
+		# utility states filed under attack types) are scored as repositioning —
+		# the effect model later confirms what they actually DO.
+		var dmgless_off := cls == "offense" \
+				and int(props.get("damage", 0)) <= 0 \
+				and not bool(props.get("projectile", false)) \
+				and not bool(props.get("is_grab", false))
+		if dmgless_off:
+			cls = "movement"
+		# Broad-tagged candidates sit outside the current cancel graph — small
+		# usability-risk penalty; the submit path re-checks them anyway.
+		if bool(a.get("_broad", false)):
+			s -= 0.25
+		# Per-candidate aim + trajectory check (v0.7.1): aimed actions point at
+		# the PREDICTED position (velocity + gravity), movement aims at the
+		# desired spacing change. The vector is stored for the submit path to
+		# push into whatever directional widget the move's data UI has.
+		var tsx = _traj_get()
+		if tsx != null and (cls == "offense" or cls == "movement" \
+				or bool(props.get("projectile", false))):
+			var predp = tsx.project(ctx.get("opp_x", 0.0), ctx.get("opp_y", 0.0),
+					ctx.get("opp_vx", 0.0), ctx.get("opp_vy", 0.0),
+					ctx.get("gravity", 0.0),
+					float(max(int(props.get("startup", 0)), 0) + int(props.get("active", 0)) / 2))
+			var aim_vec := {}
+			if cls == "offense":
+				aim_vec = tsx.quantize8(float(predp.x) - float(ctx.get("my_x", 0.0)),
+						float(predp.y) - float(ctx.get("my_y", 0.0)))
+			else:
+				var pref_d := 190
+				if _cog_inst != null:
+					pref_d = int(_cog_inst.preferred_dist(cog, dist))
+				var toward_d := 1.0 if float(ctx.get("opp_x", 0.0)) >= float(ctx.get("my_x", 0.0)) else -1.0
+				var dx_des := toward_d * 0.5
+				if dist > pref_d + 40:
+					dx_des = toward_d
+				elif dist < pref_d - 40 and threat >= 1:
+					dx_des = -toward_d
+				aim_vec = tsx.quantize8(dx_des, 0.0)
+			var aimchk = tsx.aim_check(ctx.get("my_x", 0.0), ctx.get("my_y", 0.0),
+					ctx.get("opp_x", 0.0), ctx.get("opp_y", 0.0),
+					ctx.get("opp_vx", 0.0), ctx.get("opp_vy", 0.0),
+					ctx.get("gravity", 0.0), props, aim_vec,
+					bool(ctx.get("opp_airborne", false)))
+			a["_aim"] = aim_vec
+			a["_aimchk"] = aimchk if typeof(aimchk) == TYPE_DICTIONARY else {}
 		if threat >= 2:
 			if cls == "defense":
 				s += 2.0 * defense
@@ -1109,12 +1429,41 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary):
 						and exposure > f_start + 4:
 					var sev := clamp(float(exposure - f_start) / 24.0, 0.0, 1.4)
 					s -= sev * (1.35 - 0.35 * cog_risk)
+			# Simultaneous-turn frame race (v0.7.1): on overlapping trajectories,
+			# whoever connects FIRST wins the exchange. If the predicted incoming
+			# action (or the opponent's fastest reachable offense) starts before
+			# us and can reach, our commitment is eaten — counter-hit risk scales
+			# with the tick margin. This is the "stop being late" term.
+			if not race_props.empty() and tsx != null:
+				var race = tsx.frame_race(c_startup if c_startup >= 0 else 0,
+						int(props.get("reach", 0)), race_props, dist)
+				a["_race_risk"] = float(race.get("counter_risk", 0.0))
+				if bool(race.get("opp_first", false)):
+					s -= float(race.get("counter_risk", 0.0)) * (1.5 - 0.4 * cog_risk)
 		# Meter: spend supers when ahead or finishing. Thrift scales the eager
 		# branch and turns the reluctant one into an actual holding penalty.
+		# Overflow discipline (v0.7.1): at the observed ceiling, further holding
+		# is expiring value — spending beats hoarding (fixes level-9 hoarding);
+		# below the ceiling, patience still wins unless ahead or threatened.
 		if int(props.get("super_level", 0)) > 0:
+			var sc_o = _seat_counters.get(pid, null)
+			var at_cap := false
+			if typeof(sc_o) == TYPE_DICTIONARY:
+				at_cap = supers >= int(sc_o.get("max_supers", 0)) and supers >= 3
 			if supers > 0:
-				if hp_diff >= 0 or threat >= 1:
+				if cls == "defense":
+					# Defensive supers (super-typed parries, invuln reversals)
+					# follow threat discipline EVEN WHEN AHEAD — burning meter
+					# on a defensive super in empty neutral is waste, not
+					# pressure. (v0.7.1: the ParrySuper-at-zero-threat leak.)
+					if threat >= 2 or stuck:
+						s += 0.7 * defense
+					else:
+						s -= 0.45 * cog_thrift
+				elif hp_diff >= 0 or threat >= 1:
 					s += 0.8 * super_w
+				elif at_cap:
+					s += 0.45 * super_w
 				else:
 					s += 0.2 * super_w - 0.35 * cog_thrift
 			else:
@@ -1129,6 +1478,11 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary):
 				s += (0.85 + 0.55 * urgency) * defense
 			else:
 				s -= 0.55 * cog_thrift
+				# Opening-turn leak fix (v0.7.1): in the first turns of a round
+				# with zero threat there is no case to answer — a consumable
+				# reset held now is worth more than one spent on nothing.
+				if int(ctx.get("turn", 0)) <= 5:
+					s -= 0.45 * cog_thrift
 			var ulu = _util_last_used.get(pid, null)
 			if typeof(ulu) == TYPE_DICTIONARY and ulu.has(nm) \
 					and int(_field(game, "current_tick", 0)) - int(ulu.get(nm, -999)) <= 25:
@@ -1263,21 +1617,62 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary):
 		# Exact counter-play against the predicted / live incoming attack
 		# (block height + parry timing, roll direction, brace type, push block).
 		s += _defense_score(a, ctx, st, drv, defense, enemy_w, key)
-		# Intentional mobility (v0.7.0): movement is valued by where it actually
-		# lands — learned spacing outcomes (EMA of the alignment change past uses
-		# of this exact move produced), alignment with the profile's preferred
-		# band, and recovery safety. Direction is never guessed: what a move
-		# does to our spacing is learned from observed outcomes.
+		# Intentional mobility (v0.7.1): movement is a first-class decision,
+		# scored by the NEXT-TURN STATE it produces — learned displacement (what
+		# this exact move actually does, observed online via the effect model),
+		# the resulting spacing alignment, elevation alignment, escape corridors
+		# when threatened, momentum control, and follow-up options unlocked.
+		# Damage-less "attack"-typed mod actions (dashes/teleports/repositioning
+		# states) are routed here too — the effect model decides what they are,
+		# not their type label. This is what keeps a modded character from
+		# standing still and attacking into the void.
 		if cls == "movement":
-			var mee = _move_effect.get(pid, null)
-			if typeof(mee) == TYPE_DICTIONARY:
-				var mef = mee.get(nm, null)
-				if typeof(mef) == TYPE_DICTIONARY and int(mef.get("n", 0)) > 0:
-					s += cog_mob * clamp(float(mef.get("dalign", 0.0)), -1.0, 1.0) * 0.9
+			var effd := _effect_delta(pid, nm)
+			var eff_n := int(effd.get("n", 0))
 			var align_now := _spacing_align(cog, dist)
-			if int(props.get("force_speed", 0)) != 0 \
-					or String(a.get("category", "")) == "Aerial":
-				s += 0.22 * cog_mob * clamp(1.0 - align_now, 0.0, 1.5)
+			# Direction-agnostic prior: misaligned spacing makes repositioning
+			# valuable even before this move's effect is known.
+			s += 0.22 * cog_mob * clamp(1.0 - align_now, 0.0, 1.5)
+			if eff_n > 0:
+				var trust_e := clamp(float(eff_n) / 4.0, 0.0, 1.0)
+				var dx_eff := float(effd.get("dx", 0.0)) * trust_e
+				var dy_eff := float(effd.get("dy", 0.0)) * trust_e
+				var dxs := float(ctx.get("opp_x", 0.0)) - float(ctx.get("my_x", 0.0))
+				var new_dist := abs(dxs - dx_eff)
+				var align_new := _spacing_align(cog, int(new_dist))
+				s += cog_mob * clamp(align_new - align_now, -1.0, 1.0) * 0.9
+				# Elevation alignment with the predicted foe.
+				var achk: Dictionary = a.get("_aimchk", {})
+				var opp_py := float(achk.get("pred_y", ctx.get("opp_y", 0.0)))
+				var new_y := float(ctx.get("my_y", 0.0)) + dy_eff
+				s += 0.18 * cog_mob * (1.0 - clamp(abs(new_y - opp_py) / 260.0, 0.0, 1.0))
+				# Escape corridor: threatened + spacing-increasing = valuable.
+				if threat >= 1 and new_dist > float(dist) + 10.0:
+					s += 0.35 * cog_mob * cog_defb
+				# Momentum control: braking a fast drift is control; being
+				# carried helplessly while threatened is not.
+				var my_vx := _vel_estimate(pid)
+				if abs(my_vx) > 9.0:
+					if dx_eff * my_vx < 0.0:
+						s += 0.2 * cog_mob
+					elif threat >= 1:
+						s -= 0.25 * (1.0 + float(threat))
+				# Follow-up options unlocked from the new position.
+				if my_fast_reach > 0 and new_dist <= float(my_fast_reach) + 60.0:
+					s += 0.15 * cog_mob
+			# "No credible offense" pressure: when no attack can credibly
+			# connect from here, movement/setup MUST outscore whiffing attacks
+			# in place.
+			if best_off_feas < 0.4:
+				s += 0.55 * cog_mob * (1.0 - best_off_feas / 0.4)
+			# Escape/losing pressure (v0.7.1): when the seat is behind or eating
+			# recent damage, repositioning gets an explicit nudge — trading from
+			# a losing position without changing spacing is how collapse looks.
+			# This also breaks the movement cold-start: untried movement earns
+			# its learned data here instead of never being sampled.
+			if hp_diff < -60 or recent_dmg >= 40:
+				s += 0.3 * cog_mob
+			# Recovery safety: a slow reposition inside the foe's punish window.
 			var f_start_mv := int(fast_off.get("startup", 9999))
 			if f_start_mv < 9999 and (bool(fast_off.get("proj", false)) \
 					or int(fast_off.get("reach", 0)) >= dist - 40):
@@ -1567,6 +1962,8 @@ func _context(fighter, opp) -> Dictionary:
 		"my_x": 0.0, "my_y": 0.0, "opp_x": 0.0, "opp_y": 0.0,
 		"opp_vx": 0.0, "opp_airborne": false, "bucket": "mid",
 		"cog": {}, "stuck": false, "recent_dmg": 0,
+		# v0.7.1 trajectory context:
+		"opp_vy": 0.0, "gravity": 0.0, "turn": 0,
 	}
 	if fighter == null:
 		return ctx
@@ -1587,9 +1984,15 @@ func _context(fighter, opp) -> Dictionary:
 	# grounded so missing data never fabricates a vertical mismatch.
 	var gr = _call(opp, "is_grounded", [])
 	ctx.opp_airborne = gr != null and not bool(gr)
-	# Opponent horizontal velocity in px per sim tick (position history is
-	# sampled once per tick, so it composes directly with startup in ticks).
-	ctx.opp_vx = _vel_estimate((pid % 2) + 1)
+	# Opponent velocity in px per sim tick (position history is sampled once
+	# per tick, so it composes directly with startup in ticks) + the learned
+	# gravity of this opponent's airborne arcs (v0.7.1).
+	var opp_seat := (pid % 2) + 1
+	var opp_vel = _traj_velocities(opp_seat)
+	ctx.opp_vx = float(opp_vel.vx)
+	ctx.opp_vy = float(opp_vel.vy)
+	ctx.gravity = _traj_gravity(opp_seat)
+	ctx.turn = int(_seat_turn.get(pid, 0))
 	# Spacing bucket (same thresholds the enemy model conditions on).
 	var d0 := int(ctx.get("dist", 300))
 	ctx.bucket = "close" if d0 <= 110 else ("mid" if d0 <= 280 else "far")
@@ -1808,6 +2211,24 @@ func _vel_estimate(pid: int) -> float:
 	var b := float(hist[n - 1 - back])
 	return clamp((a - b) / float(back), -24.0, 24.0)
 
+# trajectory.gd accessors (static helpers; lazily loaded once).
+func _traj_get():
+	if _traj_script == null:
+		_traj_script = load("res://pzx/trajectory.gd")
+	return _traj_script
+
+func _traj_velocities(pid: int) -> Dictionary:
+	var ts = _traj_get()
+	if ts == null:
+		return {"vx": 0.0, "vy": 0.0}
+	return ts.velocities(_pos_hist.get(pid, []), _y_hist.get(pid, []), 6)
+
+func _traj_gravity(pid: int) -> float:
+	var ts = _traj_get()
+	if ts == null:
+		return 0.0
+	return float(ts.gravity_from(_grav_deltas.get(pid, [])))
+
 # Canonical cognitive parameter vector for the current style/personality mix.
 var _cog_inst = null
 
@@ -1897,25 +2318,31 @@ func _feasibility(a: Dictionary, ctx: Dictionary) -> float:
 	if props.empty():
 		return 0.75  # no data: neutral prior, let learning decide
 	var is_proj := bool(props.get("projectile", false))
+	var is_grab := bool(props.get("is_grab", false))
+	var startup = max(int(props.get("startup", 0)), 0)
+	var active = max(int(props.get("active", 0)), 0)
+	var reach = max(int(props.get("reach", 0)), 0)
+	var travel = max(int(props.get("force_speed", 0)), 0)
+	var t = float(startup + active / 2)
+	# Predicted opponent position at mid-active (velocity + learned gravity).
+	var pred_x = float(ctx.get("opp_x", 0.0))
+	var pred_y = float(ctx.get("opp_y", 0.0))
+	var ts = _traj_get()
+	if ts != null:
+		var pr = ts.project(ctx.get("opp_x", 0.0), ctx.get("opp_y", 0.0),
+				ctx.get("opp_vx", 0.0), ctx.get("opp_vy", 0.0),
+				ctx.get("gravity", 0.0), t)
+		var base_ox = float(ctx.get("opp_x", 0.0))
+		pred_x = clamp(float(pr.x), base_ox - 260.0, base_ox + 260.0)
+		pred_y = float(pr.y)
 	var p := 1.0
 	if not is_proj:
-		var startup = max(int(props.get("startup", 0)), 0)
-		var active = max(int(props.get("active", 0)), 0)
-		var reach = max(int(props.get("reach", 0)), 0)
-		var travel = max(int(props.get("force_speed", 0)), 0)
-		var t = float(startup + active / 2)
-		var ox = float(ctx.get("opp_x", 0.0)) + float(ctx.get("opp_vx", 0.0)) * t
-		var mx = float(ctx.get("my_x", 0.0))
-		# Clamp the extrapolation to a sane travel window (never trust velocity
-		# further than ~200px of displacement).
-		var base_ox = float(ctx.get("opp_x", 0.0))
-		ox = clamp(ox, base_ox - 200.0, base_ox + 200.0)
-		var dist_at = abs(ox - mx)
-		var eff := float(reach + travel)
+		var dist_at = abs(pred_x - float(ctx.get("my_x", 0.0)))
+		var eff = float(reach + travel)
 		# Soft horizontal overlap: full credit when the envelope covers the
 		# predicted position plus a body allowance; fades out over 70px.
 		p = clamp((eff + 26.0 - dist_at) / 70.0, 0.0, 1.0)
-	# Vertical coverage (only when the move actually records coverage flags).
+	# Vertical coverage flags (recorded geometry beats estimation)...
 	var has_cov := bool(props.get("coverage_air", false)) \
 			or bool(props.get("coverage_ground", false)) \
 			or bool(props.get("coverage_stand", false))
@@ -1926,6 +2353,17 @@ func _feasibility(a: Dictionary, ctx: Dictionary) -> float:
 		else:
 			if not bool(props.get("coverage_ground", false)) and not bool(props.get("coverage_stand", false)):
 				p *= 0.12
+	# ...then the elevation band: a flat move with no air coverage cannot
+	# reach a confirmed-airborne target outside its band — PROJECTILES
+	# INCLUDED (this is what kills shots fired straight under floaters, which
+	# the old flat "projectiles always feasible" rule waved through).
+	if bool(ctx.get("opp_airborne", false)) and not is_grab \
+			and not bool(props.get("coverage_air", false)) \
+			and not bool(props.get("hits_otg", false)):
+		var dy = abs(pred_y - float(ctx.get("my_y", 0.0)))
+		var band = 60.0 + float(reach) * 0.25
+		if dy > band:
+			p *= clamp(1.0 - (dy - band) / 160.0, 0.08, 1.0)
 	return p
 
 # Structural (property-level) relevance of a candidate as an answer to the
@@ -1946,9 +2384,12 @@ func _counter_relevance(a: Dictionary, threat_props) -> float:
 	var r := 0.0
 	if t_grab:
 		# Grabs are beaten by grab-immune tools, displacement, or a faster hit.
+		# Evasive rolls/dodges count even when their raw type says otherwise
+		# (they are defense-class tools that create distance).
 		if bool(props.get("beats_grab", false)):
 			r += 0.5
-		if cls == "movement" and int(props.get("force_speed", 0)) != 0:
+		if (cls == "movement" and int(props.get("force_speed", 0)) != 0) \
+				or _defense_kind(String(a.get("name", "")), props) == "roll":
 			r += 0.35
 		if cls == "offense" and my_fast:
 			r += 0.25
@@ -2085,6 +2526,10 @@ func _analyse_metrics() -> Dictionary:
 				"commits": {}, "dmg_by": {}, "whiffs": 0, "unforced": 0,
 				"res_uses": 0, "res_waste": 0, "hits": 0, "convs": 0,
 				"def_shifts": 0, "def_repeats": 0, "events": 0,
+				# v0.7.1 additions:
+				"move_evals": 0, "move_dx_sum": 0, "late": 0, "wrong_dir": 0,
+				"elev_miss": 0, "res_open": 0, "mspends": 0,
+				"combos": 0, "combo_len_sum": 0, "combo_len_max": 0,
 			}
 			var seats = _metrics.get("seats", null)
 			var se = seats.get(pid, null)
@@ -2125,6 +2570,26 @@ func _analyse_metrics() -> Dictionary:
 						# Every threatened defense counts; a shift is also a
 						# "def", so repeats = def_total - shifts (computed below).
 						stats["def_repeats"] = int(stats["def_repeats"]) + 1
+					elif typ == "meval":
+						stats["move_evals"] = int(stats["move_evals"]) + 1
+						var mv := int(e[3]) if e.size() >= 4 else 0
+						stats["move_dx_sum"] = int(stats["move_dx_sum"]) + abs(mv)
+					elif typ == "late_arrival":
+						stats["late"] = int(stats["late"]) + 1
+					elif typ == "wrong_dir":
+						stats["wrong_dir"] = int(stats["wrong_dir"]) + 1
+					elif typ == "elev_miss":
+						stats["elev_miss"] = int(stats["elev_miss"]) + 1
+					elif typ == "res_open":
+						stats["res_open"] = int(stats["res_open"]) + 1
+					elif typ == "mspend":
+						stats["mspends"] = int(stats["mspends"]) + 1
+					elif typ == "combo":
+						stats["combos"] = int(stats["combos"]) + 1
+						var cl := int(e[3]) if e.size() >= 4 else 0
+						stats["combo_len_sum"] = int(stats["combo_len_sum"]) + cl
+						if cl > int(stats["combo_len_max"]):
+							stats["combo_len_max"] = cl
 			var commits: Dictionary = stats["commits"]
 			var dmg_by: Dictionary = stats["dmg_by"]
 			var dmg_total := 0
@@ -2146,10 +2611,49 @@ func _analyse_metrics() -> Dictionary:
 				"conversion_rate": round(float(int(stats["convs"])) / float(max(int(stats["hits"]), 1)) * 1000.0) / 1000.0,
 				"counter_shift_rate": round(float(int(stats["def_shifts"])) / float(max(int(stats["def_repeats"]), 1)) * 1000.0) / 1000.0,
 				"commits_total": int(stats["events"]),
+				# v0.7.1: movement health, late-arrival, aim correctness,
+				# opening waste, meter spending, combo length.
+				"movement_ratio": round(float(int(stats["move_evals"])) / float(max(int(stats["events"]), 1)) * 1000.0) / 1000.0,
+				"avg_distance_change": round(float(int(stats["move_dx_sum"])) / float(max(int(stats["move_evals"]), 1))),
+				"late_arrivals": int(stats["late"]),
+				"wrong_dir_misses": int(stats["wrong_dir"]),
+				"elev_misses": int(stats["elev_miss"]),
+				"opening_resource_waste": int(stats["res_open"]),
+				"meter_spends": int(stats["mspends"]),
+				"avg_combo_len": round(float(int(stats["combo_len_sum"])) / float(max(int(stats["combos"]), 1)) * 100.0) / 100.0,
+				"max_combo_len": int(stats["combo_len_max"]),
 				"top_actions": _top_n(commits, 5),
 				"dmg_by_action": dmg_by,
 			}
+		# Non-event counters (match-wide): filtered/skipped mod actions and
+		# data-UI parameters the widgets rejected or defaulted.
+		var scw = _seat_counters.get(pid, null)
+		if typeof(scw) == TYPE_DICTIONARY:
+			var sn_raw = scw.get("skip_names", {})
+			var sr_raw = scw.get("skip_reasons", {})
+			seat_out["matchwide"] = {
+				"skipped_actions": int(scw.get("skipped", 0)),
+				"top_skipped": _top_n(sn_raw if typeof(sn_raw) == TYPE_DICTIONARY else {}, 8),
+				"skip_reasons": sr_raw if typeof(sr_raw) == TYPE_DICTIONARY else {},
+				"move_cands": int(scw.get("move_cands", 0)),
+				"param_defaulted": int(scw.get("param_defaulted", 0)),
+				"cap_turns": int(scw.get("cap_turns", 0)),
+				"max_supers": int(scw.get("max_supers", 0)),
+			}
 		out["seats"][pid] = seat_out
+	# Per-turn decision latency (v0.7.1): avg / p95 / max in ms.
+	if _lat_n > 0:
+		var ring_sorted = _lat_ring.duplicate()
+		ring_sorted.sort()
+		var p95_idx := int(float(ring_sorted.size()) * 0.95)
+		if p95_idx >= ring_sorted.size():
+			p95_idx = ring_sorted.size() - 1
+		out["latency_ms"] = {
+			"avg": round(float(_lat_sum) / float(_lat_n) / 1000.0 * 100.0) / 100.0,
+			"p95": round(float(ring_sorted[p95_idx]) / 1000.0 * 100.0) / 100.0 if not ring_sorted.empty() else 0.0,
+			"max": round(float(_lat_max) / 1000.0 * 100.0) / 100.0,
+			"samples": _lat_n,
+		}
 	# Live whole-match divergence between the seats' pick distributions.
 	var c1 := {}
 	var c2 := {}
@@ -2176,6 +2680,9 @@ func _top_n(dist: Dictionary, n: int) -> Array:
 
 func _sort_count_desc(a: Dictionary, b: Dictionary) -> bool:
 	return int(a.get("n", 0)) > int(b.get("n", 0))
+
+func _sort_q_desc(a: Dictionary, b: Dictionary) -> bool:
+	return float(a.get("q", 0.0)) > float(b.get("q", 0.0))
 
 # Persist the match analysis as text (user://pzx/metrics/last_match.json).
 func _write_match_metrics():
@@ -2223,9 +2730,7 @@ func _candidates(fighter, pid: int) -> Array:
 	if typeof(ac) != TYPE_DICTIONARY:
 		return out
 	var cancel_into := _cancel_into(fighter)
-	var grounded := bool(_call(fighter, "is_grounded", []))
 	var props_by_name_pid: Dictionary = last_move_props.get(pid, {})
-	var broad := []
 	for category in ac:
 		var list = ac[category]
 		if typeof(list) != TYPE_ARRAY:
@@ -2235,8 +2740,13 @@ func _candidates(fighter, pid: int) -> Array:
 			if state == null or typeof(state) != TYPE_OBJECT:
 				continue
 			if not bool(_field(state, "show_in_menu", true)):
+				# Hidden states are counted AND named, never silently lost —
+				# modded characters with unusual UI flags stay diagnosable.
+				_note_skipped(pid, String(_field(state, "name", "?")), "hidden")
 				continue
-			if not _state_available(state):
+			var skip_reason := [""]
+			if not _state_available(state, skip_reason):
+				_note_skipped(pid, String(_field(state, "name", "?")), String(skip_reason[0]))
 				continue
 			var nm := String(_field(state, "name", ""))
 			var cand := {
@@ -2245,14 +2755,34 @@ func _candidates(fighter, pid: int) -> Array:
 				"data_ui": _field(state, "data_ui_scene", null),
 				"state": state,
 				"props": props_by_name_pid.get(nm, {}),
+				# v0.7.1: actions the current state's cancel graph does not
+				# list are NO LONGER dropped — they ride along tagged "_broad"
+				# (scored with a penalty, re-checked for usability at submit
+				# time). This is what keeps modded dashes/teleports/stances in
+				# unusual categories from vanishing while attacks remain.
+				"_broad": not cat_allowed,
 			}
-			if cat_allowed:
-				out.append(cand)
-			else:
-				broad.append(cand)
-	if out.empty():
-		return broad
+			if cand.size() > 200:
+				break
+			out.append(cand)
+			if out.size() >= 220:
+				break
 	return out
+
+func _note_skipped(pid: int, name: String = "?", reason: String = "?"):
+	var sc = _seat_counters.get(pid, null)
+	if typeof(sc) == TYPE_DICTIONARY:
+		sc["skipped"] = int(sc.get("skipped", 0)) + 1
+		var sn = sc.get("skip_names", null)
+		if typeof(sn) != TYPE_DICTIONARY:
+			sn = {}
+			sc["skip_names"] = sn
+		sn[name] = int(sn.get(name, 0)) + 1
+		var sr = sc.get("skip_reasons", null)
+		if typeof(sr) != TYPE_DICTIONARY:
+			sr = {}
+			sc["skip_reasons"] = sr
+		sr[reason] = int(sr.get(reason, 0)) + 1
 
 func _cancel_into(fighter) -> Array:
 	var st = _call(fighter, "current_state", [])
@@ -2269,15 +2799,25 @@ func _cancel_into(fighter) -> Array:
 		return []
 	return into
 
-func _state_available(state) -> bool:
+# Usability gate with REASON reporting (v0.7.1): "" = usable, "hidden" /
+# "usable" / "stance" = the gate that blocked it. Modded characters whose kits
+# are gated behind stances/resources stay diagnosable instead of looking like
+# the bot simply ignores them.
+func _state_available(state, reason: Array = []) -> bool:
 	if state.has_method("is_usable_with_grounded_check"):
 		if not bool(state.callv("is_usable_with_grounded_check", [false, false])):
+			if reason != null and not reason.empty():
+				reason[0] = "usable"
 			return false
 	elif state.has_method("is_usable"):
 		if not bool(state.call("is_usable")):
+			if reason != null and not reason.empty():
+				reason[0] = "usable"
 			return false
 	if state.has_method("allowed_in_stance"):
 		if not bool(state.call("allowed_in_stance")):
+			if reason != null and not reason.empty():
+				reason[0] = "stance"
 			return false
 	return true
 
@@ -2291,6 +2831,9 @@ func _data_for(a: Dictionary, plan = null):
 		if kind == "roll":
 			return {"x": int(plan.get("dir", 1)), "y": 0}
 	if a.data_ui != null:
+		var aim0 = a.get("_aim", null)
+		if typeof(aim0) == TYPE_DICTIONARY and not aim0.empty():
+			return {"x": int(aim0.get("x", 0)), "y": int(aim0.get("y", 0))}
 		return {"x": 0, "y": 0}
 	return null
 
@@ -2344,7 +2887,16 @@ func _queue(pid: int, action: String, data, ctx: Dictionary, props: Dictionary, 
 	var pl = plan if typeof(plan) == TYPE_DICTIONARY else {}
 	var cd: Dictionary = cand if typeof(cand) == TYPE_DICTIONARY else {}
 	var feas := float(cd.get("_feas", 0.75))
-	pending[pid] = {"action": action, "data": data, "ts": OS.get_ticks_msec(), "plan": pl, "feas": feas}
+	pending[pid] = {
+		"action": action, "data": data, "ts": OS.get_ticks_msec(), "plan": pl,
+		"feas": feas,
+		# v0.7.1: the targeting decision travels with the commit so the submit
+		# path can push it into the move's data UI, and the whiff path can
+		# attribute misses (elevation / wrong direction / lost frame race).
+		"aim": cd.get("_aim", {}),
+		"aimchk": cd.get("_aimchk", {}),
+		"race_risk": float(cd.get("_race_risk", 0.0)),
+	}
 	last_action[pid] = action
 	last_action_ctx[pid] = ctx
 	# Humanizer: hold this commit behind a variable "thinking" pause.
@@ -2387,14 +2939,33 @@ func _queue(pid: int, action: String, data, ctx: Dictionary, props: Dictionary, 
 				if last_k != "" and dk != last_k:
 					_metric_event(pid, "def_shift", dk)
 				_last_def_kind[pid] = dk
-		# Movement outcome watch: sample where this move actually lands us.
-		if cls == "movement":
-			_move_watch[pid] = {
-				"action": action, "tick": int(_field(game, "current_tick", 0)),
-				"dist0": int(ctx.get("dist", 0)),
-				"align0": _spacing_align(ctx.get("cog", {}), int(ctx.get("dist", 0))),
-				"cog": ctx.get("cog", {}),
-			}
+		# Effect-model watch (v0.7.1): measure what this action ACTUALLY did —
+		# displacement, resource cost/gain, damage dealt/taken — a few ticks
+		# from now. This is the universal capability discovery: every modded
+		# action's real behavior is learned from observed state deltas, never
+		# assumed from its type label or name.
+		var f_snap = _player(game, pid)
+		var o_snap = _player(game, (pid % 2) + 1)
+		var fp_s = _call(f_snap, "get_pos", [])
+		_pending_eval[pid] = {
+			"action": action,
+			"tick": int(_field(game, "current_tick", 0)),
+			"cls": cls,
+			"x": float(fp_s.x) if fp_s != null and typeof(fp_s) == TYPE_VECTOR2 else 0.0,
+			"y": float(fp_s.y) if fp_s != null and typeof(fp_s) == TYPE_VECTOR2 else 0.0,
+			"hp": int(_field(f_snap, "hp", -1)),
+			"meter": int(_field(f_snap, "super_meter", 0)),
+			"supers": int(_field(f_snap, "supers_available", 0)),
+			"opp_hp": int(_field(o_snap, "hp", -1)),
+		}
+		# Meter-spend + opening-waste diagnostics (v0.7.1).
+		if is_util or int(props.get("super_level", 0)) > 0:
+			if int(_seat_turn.get(pid, 0)) <= 5 and int(ctx.get("threat", 0)) <= 1:
+				_metric_event(pid, "res_open", action)
+			if int(props.get("super_level", 0)) > 0:
+				_metric_event(pid, "mspend", action,
+						int(_field(_player(game, pid), "supers_available", 0)))
+	_seat_turn[pid] = int(_seat_turn.get(pid, 0)) + 1
 	stats.turns = int(stats.get("turns", 0)) + 1
 
 # Same-move penalty: the more recently (and more often) a move has been used,
@@ -2412,7 +2983,11 @@ func _repetition_penalty(pid: int, name: String) -> float:
 			p += 0.85 * pow(0.68, float(i))
 	return p
 
-# Usage balancing: nudge away from moves that have dominated this match's picks.
+# Usage balancing: nudge away from moves that have dominated this match's
+# picks. Super-linear past 5 uses (v0.7.1): a move that has become the whole
+# strategy pays exponentially more the harder it is leaned on — the
+# diminishing-returns force that stops one tool (grab, projectile, ...) from
+# silently replacing another as the dominant spam.
 func _usage_penalty(pid: int, name: String) -> float:
 	var u = _usage.get(pid, null)
 	if typeof(u) != TYPE_DICTIONARY:
@@ -2420,7 +2995,11 @@ func _usage_penalty(pid: int, name: String) -> float:
 	var n := int(u.get(name, 0))
 	if n <= 1:
 		return 0.0
-	return min(0.38, 0.075 * float(n - 1))
+	var p := 0.075 * float(n - 1)
+	if n > 5:
+		var over := float(n - 5)
+		p += 0.05 * over * over
+	return min(1.4, p)
 
 # Called every frame by the engine node while the agent is active. Lets a
 # queued action wait for the UI panel to open (it does so a frame after the
@@ -2530,6 +3109,7 @@ func _metrics_live() -> Dictionary:
 	return {
 		"js": round(_js_div(c1, c2) * 10000.0) / 10000.0,
 		"seats": seat_out,
+		"lat_ms": round(float(_lat_sum) / float(max(_lat_n, 1)) / 1000.0 * 100.0) / 100.0,
 	}
 
 func _debug() -> bool:
@@ -2573,7 +3153,7 @@ func poll():
 		# Humanizer: wait out the variable deliberation pause before committing.
 		if OS.get_ticks_msec() < int(human_delay_until.get(pid, 0)):
 			continue
-		if _submit(int(pid), String(p.action), p.data, p.get("plan", {})):
+		if _submit(int(pid), String(p.action), p.data, p.get("plan", {}), p.get("aim", {})):
 			continue
 		# Panel missing entirely (UI not initialized?) -> fallback once stale.
 		if _panel(int(pid)) == null and int(OS.get_ticks_msec()) - int(p.ts) > 500:
@@ -2608,7 +3188,7 @@ func _resume_waiting():
 		on_player_actionable(f)
 
 # Submit through the real UI panel. Returns true if the action was committed.
-func _submit(pid: int, action: String, data, plan = null) -> bool:
+func _submit(pid: int, action: String, data, plan = null, aim = null) -> bool:
 	var panel = _panel(pid)
 	var fighter = _player(game, pid)
 	if panel != null:
@@ -2625,7 +3205,7 @@ func _submit(pid: int, action: String, data, plan = null) -> bool:
 		# a complete get_extra() — the online commit/reveal replays that extra, so
 		# skipping the selection step desyncs multiplayer.
 		_ui_select_move(panel, action)
-		data = _real_data(panel, action, fighter, data, plan)
+		data = _real_data(panel, action, fighter, data, plan, aim)
 		panel.callv("on_action_submitted", [action, data])
 		stats.submitted = int(stats.get("submitted", 0)) + 1
 		if logged_submits < 12:
@@ -2663,7 +3243,7 @@ func _safe_action(fighter, action: String) -> String:
 # human click would: set the data node's facing to the opponent, then apply the
 # planned defensive parameters (block height, parry timing, dodge direction)
 # and read the node's data back.
-func _real_data(panel, action: String, fighter, fallback, plan = null):
+func _real_data(panel, action: String, fighter, fallback, plan = null, aim = null):
 	var button = _button_for(panel, action)
 	if button == null:
 		return fallback
@@ -2675,6 +3255,7 @@ func _real_data(panel, action: String, fighter, fallback, plan = null):
 	var pl = {}
 	if typeof(plan) == TYPE_DICTIONARY:
 		pl = plan
+	var aim_d: Dictionary = aim if typeof(aim) == TYPE_DICTIONARY else {}
 	if dn != null and typeof(dn) == TYPE_OBJECT:
 		if dn.has_method("set_facing"):
 			dn.callv("set_facing", [dir])
@@ -2697,7 +3278,26 @@ func _real_data(panel, action: String, fighter, fallback, plan = null):
 				slider.set("value", tm)
 		elif kind == "roll" and dn.has_method("set_dir_from_data"):
 			dn.callv("set_dir_from_data", [{"x": int(pl.get("dir", dir)), "y": 0}])
+		# v0.7.1 — the universal parameter fix: push the targeting decision into
+		# whatever directional widget this move's data UI carries (duck-typed on
+		# set_dir_from_data, so 8-way pads and any mod equivalent qualify). The
+		# game's widgets default to Neutral/zero, which is exactly why modded
+		# dashes/teleports/aimed shots used to fire pointlessly; now they fire
+		# with the direction the decision actually chose.
+		elif not aim_d.empty() and dn.has_method("set_dir_from_data"):
+			dn.callv("set_dir_from_data", [
+				{"x": int(aim_d.get("x", 0)), "y": int(aim_d.get("y", 0))}])
 	var d = _call(button, "get_data", [])
+	# v0.7.1 diagnostics: did the data UI accept the chosen direction? Widgets
+	# with disabled directions fall back to their own default — count those so
+	# weird mod UIs stay diagnosable instead of silently misfiring.
+	if not aim_d.empty() and typeof(d) == TYPE_DICTIONARY:
+		if int(d.get("x", 0)) != int(aim_d.get("x", 0)) \
+				or int(d.get("y", 0)) != int(aim_d.get("y", 0)):
+			var pid_r := _player_id(fighter)
+			var sc_r = _seat_counters.get(pid_r, null)
+			if typeof(sc_r) == TYPE_DICTIONARY:
+				sc_r["param_defaulted"] = int(sc_r.get("param_defaulted", 0)) + 1
 	if d != null:
 		return d
 	return fallback

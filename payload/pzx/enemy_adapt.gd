@@ -657,7 +657,11 @@ func my_move_adjustment(key: String, action: String, weight: float, bucket: Stri
 		adj -= 0.5
 	if hit >= 2.0 and hit_rate >= 0.55:
 		adj += 0.45
-	return clamp(adj, -2.5, 1.2) * weight
+	# The weighted product is capped at the heuristic scale (v0.7.1): a learned
+	# adjustment may dominate individual heuristics, but it must never become
+	# an unassailable dominant strategy that no penalty or alternative can
+	# contest — that is how single-move collapse happens.
+	return clamp(clamp(adj, -2.5, 1.2) * weight, -1.8, 1.8)
 
 # Reliability of using `our_action` as an answer to `enemy_action` on this
 # enemy. Smoothed success rate minus fail rate, in about [-1, 1].
@@ -703,7 +707,9 @@ func counter_adjustment(key: String, enemy_action: String, our_action: String, w
 	var good := float(c.get("ok", 0)) + 0.9 * float(c.get("evaded", 0))
 	var rate := good / (n + 1.0)
 	var trust := clamp(n / (n + 2.5), 0.0, 1.0)
-	return clamp((rate - 0.45) * 1.7, -1.0, 1.0) * trust * weight
+	# Capped at the heuristic scale (v0.7.1), same reasoning as
+	# my_move_adjustment: strong learned signal, never unassailable.
+	return clamp(clamp((rate - 0.45) * 1.7, -1.0, 1.0) * trust * weight, -1.5, 1.5)
 
 # Has a counter-try been recorded for (enemy_action, our_action)? False when
 # this pairing is completely untested — the exploration trigger for trying

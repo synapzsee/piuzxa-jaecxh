@@ -8,7 +8,7 @@ extends Node
 # down with it.
 
 const TAG := "PZX"
-const PAYLOAD_VERSION := "0.7.0"
+const PAYLOAD_VERSION := "0.7.1"
 
 var cfg = null          # res://pzx/config.gd (Reference)
 var safety = null       # res://pzx/safety.gd (Reference)
@@ -118,9 +118,38 @@ func _debug_autostart():
 	print(TAG, ": DBG css buttons=", btns.size() if btns != null else -1)
 	if btns == null or btns.size() == 0:
 		return
+	# Discovery print (debug builds): every selectable character's node name —
+	# this is what get_character_data() uses, and what mod-added characters
+	# (addCustomChar) carry, so the list is complete for any mod.
+	if _debug():
+		var btn_names := []
+		for b in btns:
+			if b != null and typeof(b) == TYPE_OBJECT:
+				btn_names.append(String(b.get("name", "?")))
+		print(TAG, ": DBG css button names=", btn_names)
+	# Optional config-driven picks for targeted testing (autostart_p1/p2 hold
+	# character-name substrings, matched case-insensitively; no character is
+	# hardcoded — the names come from the config and the game's own roster).
+	var idx1 := 0
+	var idx2 := 1 if btns.size() > 1 else 0
+	if cfg != null:
+		var want1 := String(cfg.get_flag("autostart_p1", "")).to_lower()
+		var want2 := String(cfg.get_flag("autostart_p2", "")).to_lower()
+		if want1 != "":
+			for i in range(btns.size()):
+				var bn := String(btns[i].get("name", "")).to_lower()
+				if want1 in bn:
+					idx1 = i
+					break
+		if want2 != "":
+			for i in range(btns.size()):
+				var bn2 := String(btns[i].get("name", "")).to_lower()
+				if want2 in bn2:
+					idx2 = i
+					break
 	var sc = css.get("selected_characters")
-	sc[1] = css.call("get_character_data", btns[0])
-	sc[2] = css.call("get_character_data", btns[1] if btns.size() > 1 else btns[0])
+	sc[1] = css.call("get_character_data", btns[idx1])
+	sc[2] = css.call("get_character_data", btns[idx2])
 	css.set("selected_characters", sc)
 	print(TAG, ": DBG selected=", sc)
 	var data = css.call("get_match_data")
