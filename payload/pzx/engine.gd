@@ -8,7 +8,7 @@ extends Node
 # down with it.
 
 const TAG := "PZX"
-const PAYLOAD_VERSION := "0.7.4"
+const PAYLOAD_VERSION := "0.7.5"
 
 var cfg = null          # res://pzx/config.gd (Reference)
 var safety = null       # res://pzx/safety.gd (Reference)

@@ -8,6 +8,26 @@ extends CanvasLayer
 
 const TAG := "PZX"
 
+# Brain level names (index = YomihAI difficulty 0-5) and what each really does,
+# taken from yomih/Difficulty.gd's LEVELS table.
+const BRAIN_LEVELS := ["Super low", "Low", "Medium", "High", "Super high", "Max"]
+const BRAIN_LEVEL_NOTES := [
+	"≈30 simulations, 1.5 s cap — slips like a human on purpose (~30% of decisions). Warm-up level.",
+	"≈45 simulations, 3 s — shallow 1-turn lookahead, timed parries, no slips.",
+	"≈75 simulations, 7 s — thinks while you decide, matrix-first, learns your habits.",
+	"≈150 simulations, 5 s — 2-turn combo lookahead, wider screening.",
+	"≈200 simulations, 8 s — 3-turn lookahead, probes your best answers.",
+	"Thinks until the analysis is complete — ~350 simulations/turn, up to 60 s, full search + oracle. The strongest; recommended.",
+]
+const BRAIN_PERS := ["Balanced", "Rushdown", "Zoner", "Turtle", "Chaos"]
+const BRAIN_PERS_NOTES := [
+	"Tuned defaults — no tilt.",
+	"Wants to be close, presses initiative and the corner, a little reckless.",
+	"Keeps its distance and values its projectiles.",
+	"Takes damage personally, likes safe frame advantage, stays back.",
+	"Balanced values, much looser choices (adds slips on top of the level's).",
+]
+
 var engine = null
 var cfg = null
 var safety = null
@@ -24,9 +44,9 @@ var sw_p1 = null
 var sw_p2 = null
 var sw_selfplay = null
 var sw_neural = null
-var sl_aggr = null
-var sl_def = null
-var sl_adapt = null
+var in_aggr = null    # LineEdit: aggression (0-1, typed; doubles as value indicator)
+var in_def = null     # LineEdit: defense (0-1, typed)
+var in_adapt = null   # LineEdit: adaptivity (0-1, typed)
 var lbl_status = null
 var lbl_versions = null
 var notice_lbl = null
@@ -46,8 +66,19 @@ var lbl_personality_desc = null    # description of the selected personality
 
 # Humanizer
 var sw_humanize = null   # CheckButton: humanize submissions
-var sl_hmin = null       # HSlider: min deliberation delay (seconds)
-var sl_hmax = null       # HSlider: max deliberation delay (seconds)
+var in_hmin = null       # LineEdit: min deliberation delay (ms, typed)
+var in_hmax = null       # LineEdit: max deliberation delay (ms, typed)
+
+# Brain tab (YomihAI simulation + Nash brain)
+var sw_brain = null           # CheckButton: ai_mod
+var brain_lvl_option = null   # OptionButton: level 0-5 (super low .. max)
+var brain_pers_option = null  # OptionButton: personality 0-4
+var lbl_brain_desc = null     # what the selected level does
+var lbl_brain_pers_desc = null
+var sw_brain_online = null    # CheckButton: ai_mod_online
+var in_think = null           # LineEdit: think time (s)
+var in_budget = null          # LineEdit: frame budget (ms)
+var lbl_blend_val = null      # live value of the style blend slider
 
 # Hide menu
 var restore_dot = null   # small tap target that brings the menu back
@@ -92,7 +123,7 @@ func _build():
 	btn_panel.connect("pressed", self, "_on_menu_btn")
 	add_child(btn_panel)
 
-	# --- settings panel (tabbed: Agent / Styles) ---
+	# --- settings panel (tabbed: Agent / Brain / Styles / Personality) ---
 	panel = PanelContainer.new()
 	panel.name = "PZXPanel"
 	panel.rect_min_size = Vector2(560, 250)
@@ -138,9 +169,12 @@ func _build():
 
 	root.add_child(_spacer())
 
-	sl_aggr = _slider(root, "Aggression", "aggression")
-	sl_def = _slider(root, "Defense", "defense")
-	sl_adapt = _slider(root, "Adaptivity", "adaptivity")
+	in_aggr = _num_row(root, "Aggression", "aggression", 0.5, 0.0, 1.0, false,
+		"0–1 · how hard it presses. Recommended: 1.0 with the Max brain.")
+	in_def = _num_row(root, "Defense", "defense", 0.6, 0.0, 1.0, false,
+		"0–1 · how much it guards. Recommended: 1.0.")
+	in_adapt = _num_row(root, "Adaptivity", "adaptivity", 0.5, 0.0, 1.0, false,
+		"0–1 · how fast it learns your patterns. Recommended: 1.0.")
 
 	root.add_child(_spacer())
 
@@ -160,7 +194,72 @@ func _build():
 	row.add_child(_button(row, "Reset neural", "_on_reset_neural"))
 	row.add_child(_button(row, "Hide panel", "_on_hide"))
 
-	# Tab 2: Styles — pick the agent's playstyle persona, and optionally mix it.
+	# Tab 2: Brain — the YomihAI simulation + Nash-solver brain (v0.7.4+).
+	var brain_scroll := ScrollContainer.new()
+	brain_scroll.name = "Brain"
+	brain_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	brain_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	tabs.add_child(brain_scroll)
+
+	var broot := VBoxContainer.new()
+	broot.rect_min_size = Vector2(520, 0)
+	broot.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	broot.add_constant_override("separation", 5)
+	brain_scroll.add_child(broot)
+
+	var btitle := Label.new()
+	btitle.text = "PZX — Brain (YomihAI)"
+	broot.add_child(btitle)
+	_note(broot, "The brain simulates the match on ghost copies and solves a game-theory mix over its options. PZX clicks every choice — the same path human input takes, so online works. Level and personality apply at the next match.")
+
+	sw_brain = _check(broot, "YomihAI brain (off = classic PZX brain)", "ai_mod", true)
+
+	var lvl_label := Label.new()
+	lvl_label.text = "Level"
+	broot.add_child(lvl_label)
+	brain_lvl_option = OptionButton.new()
+	brain_lvl_option.name = "PZXBrainLevel"
+	brain_lvl_option.focus_mode = Control.FOCUS_NONE
+	brain_lvl_option.rect_min_size = Vector2(0, 44)
+	brain_lvl_option.connect("item_selected", self, "_on_brain_lvl")
+	for nm in BRAIN_LEVELS:
+		brain_lvl_option.add_item(nm)
+	broot.add_child(brain_lvl_option)
+
+	lbl_brain_desc = Label.new()
+	lbl_brain_desc.autowrap = true
+	lbl_brain_desc.text = ""
+	lbl_brain_desc.rect_min_size = Vector2(0, 40)
+	broot.add_child(lbl_brain_desc)
+
+	var bpers_label := Label.new()
+	bpers_label.text = "Personality"
+	broot.add_child(bpers_label)
+	brain_pers_option = OptionButton.new()
+	brain_pers_option.name = "PZXBrainPersonality"
+	brain_pers_option.focus_mode = Control.FOCUS_NONE
+	brain_pers_option.rect_min_size = Vector2(0, 40)
+	brain_pers_option.connect("item_selected", self, "_on_brain_pers")
+	for nm in BRAIN_PERS:
+		brain_pers_option.add_item(nm)
+	broot.add_child(brain_pers_option)
+
+	lbl_brain_pers_desc = Label.new()
+	lbl_brain_pers_desc.autowrap = true
+	lbl_brain_pers_desc.text = ""
+	lbl_brain_pers_desc.rect_min_size = Vector2(0, 32)
+	broot.add_child(lbl_brain_pers_desc)
+
+	sw_brain_online = _check(broot, "Use the brain in online matches", "ai_mod_online", true)
+
+	in_think = _num_row(broot, "Think time (s)", "ai_mod_think_time", 8.0, 1.0, 60.0, false,
+		"How long a finished brain keeps thinking before locking in. Recommended: 8. Max thinks until done (up to 60 s).")
+	in_budget = _num_row(broot, "Frame budget (ms)", "ai_mod_frame_budget_ms", 12, 1.0, 50.0, true,
+		"Thinking work per frame — lower keeps the game smoother. Recommended: 12. Applies from the next turn.")
+
+	_refresh_brain()
+
+	# Tab 3: Styles — pick the agent's playstyle persona, and optionally mix it.
 	var styles_scroll := ScrollContainer.new()
 	styles_scroll.name = "Styles"
 	styles_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -220,10 +319,14 @@ func _build():
 	sl_blend.focus_mode = Control.FOCUS_NONE
 	sl_blend.connect("value_changed", self, "_on_style_blend")
 	blend_box.add_child(sl_blend)
+	lbl_blend_val = Label.new()
+	lbl_blend_val.text = "0%"
+	lbl_blend_val.rect_min_size = Vector2(52, 0)
+	blend_box.add_child(lbl_blend_val)
 
 	_populate_styles()
 
-	# Tab 3: Personality — the agent's whole character, plus pacing and display.
+	# Tab 4: Personality — the agent's whole character, plus pacing and display.
 	var pers_scroll := ScrollContainer.new()
 	pers_scroll.name = "Personality"
 	pers_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -275,34 +378,10 @@ func _build():
 	htitle.text = "Humanizer (deliberation pause)"
 	proot.add_child(htitle)
 	sw_humanize = _check(proot, "Humanize submissions", "humanize", true)
-	var hmin_box := HBoxContainer.new()
-	proot.add_child(hmin_box)
-	var hmin_lbl := Label.new()
-	hmin_lbl.text = "Min delay"
-	hmin_lbl.rect_min_size = Vector2(110, 0)
-	hmin_box.add_child(hmin_lbl)
-	sl_hmin = HSlider.new()
-	sl_hmin.min_value = 0.0
-	sl_hmin.max_value = 10.0
-	sl_hmin.step = 0.5
-	sl_hmin.rect_min_size = Vector2(280, 30)
-	sl_hmin.focus_mode = Control.FOCUS_NONE
-	sl_hmin.connect("value_changed", self, "_on_hmin")
-	hmin_box.add_child(sl_hmin)
-	var hmax_box := HBoxContainer.new()
-	proot.add_child(hmax_box)
-	var hmax_lbl := Label.new()
-	hmax_lbl.text = "Max delay"
-	hmax_lbl.rect_min_size = Vector2(110, 0)
-	hmax_box.add_child(hmax_lbl)
-	sl_hmax = HSlider.new()
-	sl_hmax.min_value = 0.0
-	sl_hmax.max_value = 12.0
-	sl_hmax.step = 0.5
-	sl_hmax.rect_min_size = Vector2(280, 30)
-	sl_hmax.focus_mode = Control.FOCUS_NONE
-	sl_hmax.connect("value_changed", self, "_on_hmax")
-	hmax_box.add_child(sl_hmax)
+	in_hmin = _num_row(proot, "Min delay (ms)", "humanize_min_ms", 9500, 0.0, 60000.0, true,
+		"Deliberation pause range, in milliseconds. Recommended: 9500. Keep min ≤ max.")
+	in_hmax = _num_row(proot, "Max delay (ms)", "humanize_max_ms", 12000, 0.0, 60000.0, true,
+		"Recommended: 12000.")
 
 	proot.add_child(_spacer())
 	proot.add_child(_button(proot, "Hide menu", "_on_hide_menu"))
@@ -325,7 +404,7 @@ func _build():
 	_apply_menu_visibility()
 
 func _version_line() -> String:
-	var v := "payload 0.7.4"
+	var v := "payload 0.7.5"
 	if engine != null and engine.cfg != null:
 		v += " | game " + str(engine.cfg.get_flag("_game_version_cache", "?"))
 	return v
@@ -340,26 +419,74 @@ func _check(parent: Node, text: String, key: String, dflt: bool) -> CheckButton:
 	parent.add_child(c)
 	return c
 
-func _slider(parent: Node, text: String, key: String) -> HSlider:
+# Small dim note under a control (recommended values, range explanations).
+func _note(parent: Node, text: String) -> Label:
+	var l := Label.new()
+	l.text = text
+	l.autowrap = true
+	l.modulate = Color(1, 1, 1, 0.6)
+	parent.add_child(l)
+	return l
+
+# Label + typed numeric input + note row. The input doubles as the value
+# indicator: it shows the stored value and accepts a typed one — Enter or
+# focus-out commits, clamped to [vmin, vmax], rounded for ints.
+func _num_row(parent: Node, label_text: String, key: String, dflt, vmin: float, vmax: float, is_int: bool, note: String) -> LineEdit:
 	var box := HBoxContainer.new()
 	parent.add_child(box)
 	var l := Label.new()
-	l.text = text
+	l.text = label_text
 	l.rect_min_size = Vector2(180, 0)
 	box.add_child(l)
-	var s := HSlider.new()
-	s.min_value = 0.0
-	s.max_value = 1.0
-	s.step = 0.05
-	s.rect_min_size = Vector2(260, 28)
-	s.focus_mode = Control.FOCUS_NONE
-	var val := 0.5
+	var e := LineEdit.new()
+	e.rect_min_size = Vector2(96, 36)
+	var cur = float(dflt)
 	if cfg != null:
-		val = clamp(float(cfg.get_flag(key, 0.5)), 0.0, 1.0)
-	s.value = val
-	s.connect("value_changed", self, "_on_slider", [key])
-	box.add_child(s)
-	return s
+		cur = float(cfg.get_flag(key, dflt))
+	e.text = _fmt_num(cur, is_int)
+	e.connect("text_entered", self, "_on_num_entered", [e, key, vmin, vmax, is_int])
+	e.connect("focus_exited", self, "_on_num_exited", [e, key, vmin, vmax, is_int])
+	box.add_child(e)
+	if note != "":
+		_note(parent, note)
+	return e
+
+func _on_num_entered(text: String, e: LineEdit, key: String, vmin: float, vmax: float, is_int: bool):
+	_commit_num(e, key, vmin, vmax, is_int)
+
+func _on_num_exited(e: LineEdit, key: String, vmin: float, vmax: float, is_int: bool):
+	_commit_num(e, key, vmin, vmax, is_int)
+
+func _commit_num(e: LineEdit, key: String, vmin: float, vmax: float, is_int: bool):
+	if cfg == null or e == null:
+		return
+	var raw := String(e.text).strip_edges()
+	if raw == "":
+		# Nothing typed: fall back to the stored value.
+		e.text = _fmt_num(float(cfg.get_flag(key, 0.0)), is_int)
+		return
+	var val := clamp(float(raw), vmin, vmax)
+	if is_int:
+		val = round(val)
+		cfg.set_flag(key, int(val))
+		e.text = str(int(val))
+	else:
+		cfg.set_flag(key, val)
+		e.text = _fmt_num(val, is_int)
+	print(TAG, ": ", key, " = ", e.text)
+
+func _fmt_num(v: float, is_int: bool) -> String:
+	if is_int:
+		return str(int(v))
+	# Untyped: keep away from the custom build's strict `:=` inference.
+	var s = "%.2f" % v
+	# Trim trailing zeros ("1.00" -> "1", "0.85" -> "0.85"); String has no
+	# trim_zeros in Godot 3.
+	while s.ends_with("0"):
+		s = s.substr(0, s.length() - 1)
+	if s.ends_with("."):
+		s = s.substr(0, s.length() - 1)
+	return s if s != "" else "0"
 
 func _spacer() -> Control:
 	var c := Control.new()
@@ -421,9 +548,57 @@ func _on_check_toggled(on: bool, key: String):
 		if lbl_status != null:
 			lbl_status.text = "neural network " + ("enabled" if on else "disabled")
 
-func _on_slider(value: float, key: String):
-	if cfg != null:
-		cfg.set_flag(key, value)
+# --- Brain tab ---
+
+func _on_brain_lvl(idx: int):
+	if cfg == null:
+		return
+	if idx < 0 or idx >= BRAIN_LEVELS.size():
+		return
+	cfg.set_flag("ai_mod_difficulty", idx)
+	print(TAG, ": brain level -> ", BRAIN_LEVELS[idx])
+	_refresh_brain()
+
+func _on_brain_pers(idx: int):
+	if cfg == null:
+		return
+	if idx < 0 or idx >= BRAIN_PERS.size():
+		return
+	cfg.set_flag("ai_mod_personality", idx)
+	print(TAG, ": brain personality -> ", BRAIN_PERS[idx])
+	_refresh_brain()
+
+func _refresh_brain():
+	if cfg == null:
+		return
+	var lvl = clamp(int(cfg.get_flag("ai_mod_difficulty", 5)), 0, BRAIN_LEVELS.size() - 1)
+	if brain_lvl_option != null:
+		brain_lvl_option.select(int(lvl))
+	if lbl_brain_desc != null:
+		lbl_brain_desc.text = BRAIN_LEVEL_NOTES[int(lvl)]
+	var pers = clamp(int(cfg.get_flag("ai_mod_personality", 0)), 0, BRAIN_PERS.size() - 1)
+	if brain_pers_option != null:
+		brain_pers_option.select(int(pers))
+	if lbl_brain_pers_desc != null:
+		lbl_brain_pers_desc.text = BRAIN_PERS_NOTES[int(pers)]
+	if sw_brain != null:
+		sw_brain.set_pressed_no_signal(bool(cfg.get_flag("ai_mod", true)))
+	if sw_brain_online != null:
+		sw_brain_online.set_pressed_no_signal(bool(cfg.get_flag("ai_mod_online", true)))
+	if in_think != null:
+		in_think.text = _fmt_num(float(cfg.get_flag("ai_mod_think_time", 8.0)), false)
+	if in_budget != null:
+		in_budget.text = _fmt_num(float(cfg.get_flag("ai_mod_frame_budget_ms", 12)), true)
+
+func _refresh_agent_nums():
+	if cfg == null:
+		return
+	if in_aggr != null:
+		in_aggr.text = _fmt_num(float(cfg.get_flag("aggression", 0.5)), false)
+	if in_def != null:
+		in_def.text = _fmt_num(float(cfg.get_flag("defense", 0.6)), false)
+	if in_adapt != null:
+		in_adapt.text = _fmt_num(float(cfg.get_flag("adaptivity", 0.5)), false)
 
 func _on_rebuild():
 	if engine != null and engine.movedb != null:
@@ -494,6 +669,8 @@ func _on_style_blend(value: float):
 	if cfg == null:
 		return
 	cfg.set_flag("style_blend", clamp(value, 0.0, 1.0))
+	if lbl_blend_val != null:
+		lbl_blend_val.text = str(int(round(clamp(value, 0.0, 1.0) * 100.0))) + "%"
 	_refresh_styles()
 
 func _refresh_styles():
@@ -521,7 +698,14 @@ func _refresh_styles():
 				break
 		style_mix_option.select(mi)
 	if sl_blend != null:
-		sl_blend.set_value_no_signal(clamp(float(cfg.get_flag("style_blend", 0.0)), 0.0, 1.0))
+		# Godot 3's HSlider has no set_value_no_signal (the old call errored
+		# on every refresh and never set the value): block signals around the
+		# assignment instead.
+		sl_blend.set_block_signals(true)
+		sl_blend.value = clamp(float(cfg.get_flag("style_blend", 0.0)), 0.0, 1.0)
+		sl_blend.set_block_signals(false)
+	if lbl_blend_val != null:
+		lbl_blend_val.text = str(int(round(clamp(float(cfg.get_flag("style_blend", 0.0)), 0.0, 1.0) * 100.0))) + "%"
 	# The description explains whichever style / mix is active.
 	if lbl_style_desc != null:
 		lbl_style_desc.text = _style_desc_text(sm, cur, mix,
@@ -619,25 +803,15 @@ func _refresh_personality():
 	if lbl_personality_desc != null:
 		lbl_personality_desc.text = pm.title(cur) + " — " + pm.describe(cur)
 
-func _on_hmin(value: float):
-	if cfg == null:
-		return
-	cfg.set_flag("humanize_min_ms", int(value * 1000.0))
-
-func _on_hmax(value: float):
-	if cfg == null:
-		return
-	cfg.set_flag("humanize_max_ms", int(value * 1000.0))
-
 func _refresh_humanize():
 	if cfg == null:
 		return
 	if sw_humanize != null:
 		sw_humanize.set_pressed_no_signal(bool(cfg.get_flag("humanize", true)))
-	if sl_hmin != null:
-		sl_hmin.set_value_no_signal(clamp(float(cfg.get_flag("humanize_min_ms", 3000)) / 1000.0, 0.0, 10.0))
-	if sl_hmax != null:
-		sl_hmax.set_value_no_signal(clamp(float(cfg.get_flag("humanize_max_ms", 5500)) / 1000.0, 0.0, 12.0))
+	if in_hmin != null:
+		in_hmin.text = _fmt_num(float(cfg.get_flag("humanize_min_ms", 9500)), true)
+	if in_hmax != null:
+		in_hmax.text = _fmt_num(float(cfg.get_flag("humanize_max_ms", 12000)), true)
 
 # --- Hide menu ---
 
@@ -682,6 +856,8 @@ func _refresh():
 	if agent != null and lbl_status != null:
 		lbl_status.text = agent.summary()
 	_refresh_toggle()
+	_refresh_agent_nums()
+	_refresh_brain()
 	_refresh_styles()
 	_refresh_personality()
 	_refresh_humanize()

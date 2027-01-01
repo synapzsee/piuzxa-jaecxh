@@ -118,7 +118,11 @@ func setup(game_, root, cfg_, seats_):
 		var brain = MatrixBrain.new(seed_v, simulator, catalogs, id, evaluator)
 		Difficulty.apply(brain, evaluator, difficulty, personality)
 		brain.range_model = range_model
-		brain.opponent_model = habits.get(3 - id, null)
+		# Habits gate (their contract): only levels whose table has "habits" get
+		# the learned habit model — Difficulty.apply nulls opponent_model for
+		# the low levels, so re-assigning it unconditionally would re-enable it.
+		if bool(Difficulty.level(difficulty).get("habits", false)):
+			brain.opponent_model = habits.get(3 - id, null)
 		brains[id] = brain
 	# Diagnostics: catalog size proves the move list was discoverable at setup.
 	for id2 in seats:
