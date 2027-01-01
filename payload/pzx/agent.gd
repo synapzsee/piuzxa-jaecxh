@@ -252,7 +252,10 @@ func on_game_started(g, match_data):
 			# static inference the game's custom 3.5.1 build enforces on `:=`.
 			var online_h = net_h != null and bool(_field(net_h, "multiplayer_active", false))
 			if online_h:
-				brain_seats.append(int(_field(net_h, "player_id", 1)))
+				# ai_mod_online gate: when off, online matches stay on the
+				# classic brain (no brain seat is created at all).
+				if bool(cfg.get_flag("ai_mod_online", true)):
+					brain_seats.append(int(_field(net_h, "player_id", 1)))
 			else:
 				if bool(cfg.get_flag("drive_p1", true)):
 					brain_seats.append(1)
