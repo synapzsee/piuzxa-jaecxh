@@ -8,7 +8,7 @@ extends Node
 # down with it.
 
 const TAG := "PZX"
-const PAYLOAD_VERSION := "0.7.3"
+const PAYLOAD_VERSION := "0.7.4"
 
 var cfg = null          # res://pzx/config.gd (Reference)
 var safety = null       # res://pzx/safety.gd (Reference)
@@ -153,9 +153,23 @@ func _debug_autostart():
 	css.set("selected_characters", sc)
 	print(TAG, ": DBG selected=", sc)
 	var data = css.call("get_match_data")
-	print(TAG, ": DBG data=", data)
+	# Compact on purpose: the full match_data dictionary is hundreds of KB and
+	# once truncated the file logger mid-line (godot.log frozen at exactly
+	# 8192 B), blinding the rest of the session. The selected names above plus
+	# these first bytes are what actually needs verifying.
+	var ds := str(data)
+	print(TAG, ": DBG data=", ds.substr(0, 220))
 	main.call("_on_match_ready", data)
 	print(TAG, ": DBG match requested")
+
+# Warm the YomihAI ghost pool one frame after match start (v0.7.4). The first
+# ghost build is the expensive, riskiest part of the brain; doing it here —
+# deferred, outside any hook callback — keeps it off the first turn's critical
+# path. If it fails, the per-turn watchdog in agent.gd degrades seats to the
+# classic brain instead of the match wedging.
+func _warm_host():
+	if agent != null and agent.matrix_host != null:
+		agent.matrix_host.warm_ghosts()
 
 var _dbg_frame := 0
 

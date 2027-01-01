@@ -139,6 +139,10 @@ var _lat_n := 0
 var _lat_sum := 0
 var _lat_max := 0
 var _lat_ring := []
+# YomihAI brain host (v0.7.4): PZX clicks, the vendored MatrixBrain thinks.
+var matrix_host = null        # pzx/matrix_host.gd (null = classic heuristic brain)
+var _brain_turns := {}        # pid -> {"tick": int, "t0": msec} while a brain thought is pending
+var _brain_bypass := {}       # pid -> tick: the brain failed to start this tick; classic decides
 # Per-seat non-event counters (cap turns, skipped actions, defaulted params).
 var _seat_counters := {}
 # Combo chain tracking: pid -> {"len": int, "tick": int, "last": String}.
@@ -232,6 +236,35 @@ func on_game_started(g, match_data):
 	}
 	_seat_turn = {1: 0, 2: 0}
 	_chain = {}
+	_brain_turns = {}
+	_brain_bypass = {}
+	# YomihAI brain host: rebuilt per match (ghosts and catalogs are per-match).
+	if matrix_host != null:
+		matrix_host.shutdown()
+		matrix_host = null
+	if cfg != null and bool(cfg.get_flag("ai_mod", true)):
+		var mh_script = load("res://pzx/matrix_host.gd")
+		if mh_script != null:
+			var mh = mh_script.new()
+			var brain_seats := []
+			var net_h = _network()
+			# Untyped on purpose: `Variant != null and bool(...)` defeats the
+			# static inference the game's custom 3.5.1 build enforces on `:=`.
+			var online_h = net_h != null and bool(_field(net_h, "multiplayer_active", false))
+			if online_h:
+				brain_seats.append(int(_field(net_h, "player_id", 1)))
+			else:
+				if bool(cfg.get_flag("drive_p1", true)):
+					brain_seats.append(1)
+				if bool(cfg.get_flag("drive_p2", true)):
+					brain_seats.append(2)
+			var root_h = engine if engine != null else null
+			if mh != null and root_h != null and not brain_seats.empty() and mh.setup(g, root_h, cfg, brain_seats):
+				matrix_host = mh
+				print(TAG, ": yomih brain host ready (seats=", brain_seats, ")")
+			else:
+				print(TAG, ": yomih brain host unavailable (", mh.build_error, ") — classic brain")
+				mh.shutdown()
 	if adapt == null:
 		var a = load("res://pzx/adapt.gd")
 		if a != null:
@@ -426,6 +459,12 @@ func on_game_ended(g, winner):
 	if enemy != null:
 		enemy.dirty = true
 		enemy.save_state()
+	# Free the YomihAI brain's ghosts/sandbox for this match (v0.7.4).
+	if matrix_host != null:
+		matrix_host.shutdown()
+		matrix_host = null
+	_brain_turns = {}
+	_brain_bypass = {}
 	# Flush open combo chains before the metrics write (v0.7.1).
 	for cpid in [1, 2]:
 		var chf = _chain.get(cpid, null)
@@ -464,6 +503,16 @@ func on_player_actionable(player):
 	if _game_over(game):
 		return
 	turn_player = pid
+	# YomihAI brain seat: hand the turn to the vendored MatrixBrain — it
+	# simulates on ghost copies across frames; poll() clicks the finished
+	# choice through the exact same submission path as every other pick.
+	# A seat the watchdog bypassed this tick (the brain never started) falls
+	# through to the classic decision below instead.
+	var brain_tick := int(_field(game, "current_tick", 0))
+	if matrix_host != null and matrix_host.controls(pid) and int(_brain_bypass.get(pid, -1)) != brain_tick:
+		_brain_turns[pid] = {"tick": brain_tick, "t0": OS.get_ticks_msec()}
+		matrix_host.begin_turn(pid)
+		return
 	# Observed super ceiling per seat (overflow-discipline reference, v0.7.1).
 	var sup_now := int(_field(player, "supers_available", 0))
 	var sc_m = _seat_counters.get(pid, null)
@@ -2955,7 +3004,7 @@ func _plan_for(a: Dictionary, ctx: Dictionary, fighter, opp) -> Dictionary:
 
 # ---------------------------------------------------------------- motor
 
-func _queue(pid: int, action: String, data, ctx: Dictionary, props: Dictionary, plan = null, cand = null):
+func _queue(pid: int, action: String, data, ctx: Dictionary, props: Dictionary, plan = null, cand = null, extra = null, brain = false):
 	var pl = plan if typeof(plan) == TYPE_DICTIONARY else {}
 	var cd: Dictionary = cand if typeof(cand) == TYPE_DICTIONARY else {}
 	var feas := float(cd.get("_feas", 0.75))
@@ -2968,6 +3017,8 @@ func _queue(pid: int, action: String, data, ctx: Dictionary, props: Dictionary, 
 		"aim": cd.get("_aim", {}),
 		"aimchk": cd.get("_aimchk", {}),
 		"race_risk": float(cd.get("_race_risk", 0.0)),
+		# v0.7.4: YomihAI-brain choices carry their own simulated data/extra.
+		"extra": extra, "brain": brain,
 	}
 	last_action[pid] = action
 	last_action_ctx[pid] = ctx
@@ -3144,6 +3195,15 @@ func write_status():
 		"last": last_action.duplicate(),
 		"poll_n": _poll_n,
 		"metrics": _metrics_live(),
+		# Brain visibility (v0.7.4): godot.log can die under load, so the
+		# brain state travels in status.json too — on/off, seats, turns
+		# currently thinking, seats the watchdog bypassed.
+		"brain": {
+			"on": matrix_host != null,
+			"seats": matrix_host.seats if matrix_host != null else [],
+			"active": _brain_turns.keys(),
+			"bypass": _brain_bypass,
+		},
 	}
 	var f = File.new()
 	if f.open("user://pzx/status.json", File.WRITE) == OK:
@@ -3231,6 +3291,33 @@ func poll():
 	# actionable hook was missed): if the game is waiting on a driven player
 	# who has no pending pick and no queued action, decide now.
 	_resume_waiting()
+	# Brain watchdog (v0.7.4): if begin_turn died before arming the host's
+	# turn (the godot log proved unreliable, so the trace lives in
+	# pzx/brain.log), the seat would wait forever. After 2.5 s without a host
+	# turn, degrade this seat to the classic brain for the current tick; the
+	# brain is offered the next turn again.
+	if matrix_host != null and not _brain_turns.empty():
+		var bw_now := OS.get_ticks_msec()
+		for bpid in _brain_turns.keys():
+			var bti = _brain_turns.get(bpid, null)
+			if bti == null or matrix_host.has_turn(int(bpid)):
+				continue
+			if bw_now - int(bti.get("t0", 0)) < 2500:
+				continue
+			var btick := int(_field(game, "current_tick", 0))
+			_brain_bypass[int(bpid)] = btick
+			_brain_turns.erase(int(bpid))
+			matrix_host.blog("P", int(bpid), ": brain never started tick ", btick,
+				" — classic fallback for this turn")
+			var bf = _player(game, int(bpid))
+			if bf != null:
+				on_player_actionable(bf)
+	# YomihAI brain: step pending thoughts within this frame's budget; click
+	# the finished ones through the normal submission pipeline (v0.7.4).
+	if matrix_host != null and not _brain_turns.empty():
+		var ready_brains = matrix_host.step_pending()
+		for bpid in ready_brains:
+			_submit_brain(int(bpid))
 	if pending.empty():
 		return
 	# The game opens P1's turn and then P2's turn on the following physics
@@ -3245,7 +3332,8 @@ func poll():
 		# Humanizer: wait out the variable deliberation pause before committing.
 		if OS.get_ticks_msec() < int(human_delay_until.get(pid, 0)):
 			continue
-		if _submit(int(pid), String(p.action), p.data, p.get("plan", {}), p.get("aim", {})):
+		if _submit(int(pid), String(p.action), p.data, p.get("plan", {}), p.get("aim", {}),
+				p.get("extra"), bool(p.get("brain", false))):
 			continue
 		# Panel missing entirely (UI not initialized?) -> fallback once stale.
 		if _panel(int(pid)) == null and int(OS.get_ticks_msec()) - int(p.ts) > 500:
@@ -3270,6 +3358,11 @@ func _resume_waiting():
 	for pid in [1, 2]:
 		if pending.has(pid) or not _should_drive(pid):
 			continue
+		# A brain seat with a pending thought is not "waiting unrecovered" —
+		# re-firing the actionable hook here would restart begin_turn every
+		# poll (a hot loop that once burned a match for 7 minutes).
+		if _brain_turns.has(pid):
+			continue
 		var f = _player(game, pid)
 		if f == null:
 			continue
@@ -3279,8 +3372,42 @@ func _resume_waiting():
 			continue
 		on_player_actionable(f)
 
+# Click a finished YomihAI-brain choice through the normal pipeline (v0.7.4):
+# the choice carries the exact data/extra the brain simulated, so the panel's
+# widget defaults are NOT re-read; the selection step still runs for online
+# commit/reveal fidelity, and a usability re-check degrades unsafe mod picks
+# to a hold instead of a Forfeit.
+func _submit_brain(pid: int):
+	if matrix_host == null or not _brain_turns.has(pid):
+		return
+	var choice = matrix_host.take_choice(pid)
+	_brain_turns.erase(pid)
+	# Untyped: Dictionary.get() is Variant — the game's custom 3.5.1 build
+	# rejects `:=` on it (the official 3.5.1 parser does not).
+	var ctx = last_action_ctx.get(pid, {})
+	if choice == null or typeof(choice) != TYPE_DICTIONARY:
+		_queue(pid, "Continue", null, ctx, {}, null, null)
+		return
+	var action := String(choice.get("action", "Continue"))
+	var data = choice.get("data")
+	var extra = choice.get("extra")
+	action = matrix_host.safe_action_for(pid, {"action": action, "data": data, "extra": extra})
+	if action == "Continue":
+		data = null
+		extra = null
+	# Diagnostics: what the brain chose, and whether it actually simulated.
+	var brain_dbg = matrix_host.brains.get(pid, null)
+	var sims_dbg := -1
+	if brain_dbg != null and brain_dbg.get("sims_run") != null:
+		sims_dbg = int(brain_dbg.get("sims_run"))
+	if logged_submits < 12:
+		logged_submits += 1
+		print(TAG, ": brain submit p", pid, " -> ", action, " sims=", sims_dbg)
+	var props: Dictionary = props_by_name.get(action, {})
+	_queue(pid, action, data, ctx, props, null, null, extra, true)
+
 # Submit through the real UI panel. Returns true if the action was committed.
-func _submit(pid: int, action: String, data, plan = null, aim = null) -> bool:
+func _submit(pid: int, action: String, data, plan = null, aim = null, extra = null, brain = false) -> bool:
 	var panel = _panel(pid)
 	var fighter = _player(game, pid)
 	if panel != null:
@@ -3297,8 +3424,14 @@ func _submit(pid: int, action: String, data, plan = null, aim = null) -> bool:
 		# a complete get_extra() — the online commit/reveal replays that extra, so
 		# skipping the selection step desyncs multiplayer.
 		_ui_select_move(panel, action)
-		data = _real_data(panel, action, fighter, data, plan, aim)
-		panel.callv("on_action_submitted", [action, data])
+		if brain:
+			# The brain's choice carries its own simulated data/extra — submit
+			# them verbatim (re-reading the panel widgets would replace the
+			# simulated parameters with the widget defaults).
+			panel.callv("on_action_submitted", [action, data, extra])
+		else:
+			data = _real_data(panel, action, fighter, data, plan, aim)
+			panel.callv("on_action_submitted", [action, data])
 		stats.submitted = int(stats.get("submitted", 0)) + 1
 		if logged_submits < 12:
 			logged_submits += 1
@@ -3307,7 +3440,8 @@ func _submit(pid: int, action: String, data, plan = null, aim = null) -> bool:
 	# Fallback: direct fighter commit (same slot the panel signal feeds).
 	if fighter != null and fighter.has_method("on_action_selected"):
 		action = _safe_action(fighter, action)
-		fighter.callv("on_action_selected", [action, data, null])
+		var fb_extra = extra if brain else null
+		fighter.callv("on_action_selected", [action, data, fb_extra])
 		stats.submitted = int(stats.get("submitted", 0)) + 1
 		if logged_submits < 12:
 			logged_submits += 1
