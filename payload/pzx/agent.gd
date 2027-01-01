@@ -68,6 +68,21 @@ var combo_tick := -999             # game tick that combo was last confirmed
 var match_start_msec := 0          # for kill-fast reward shaping
 var recent_moves := {}             # pid -> recent move names (same-move penalty)
 
+# GPACA modules (the cognitive architecture). See worldmodel/workspace/goals/
+# memory/learner/personality. The agent below is the orchestrator that runs the
+# cognitive cycle around them.
+var worldmodel = null      # worldmodel.gd — belief + surprise + prediction
+var workspace = null       # workspace.gd  — bounded scratchpad
+var goals = null           # goals.gd      — goals, constraints, personality drives
+var episodic = null        # memory.gd     — episodic store
+var learner = null         # learner.gd    — proposer trust + consolidation
+
+# Humanizer: variable "deliberation" delay so submissions don't look instant.
+# Grounded in how long a person actually takes to weigh options in a fighting
+# game (seconds, not the ~230ms simple-reflex figure). Tunable, randomized.
+var human_delay_until := {}    # pid -> ms epoch when the delayed submit may fire
+var human_deliberating := {}   # pid -> bool (a human-like pause is in progress)
+
 var stats := {
 	"turns": 0, "submitted": 0, "hits_landed": 0, "exchanges_lost": 0,
 	"blocked": 0, "parried": 0, "clashes": 0, "matches": 0, "wins": 0,
@@ -98,6 +113,8 @@ func on_game_started(g, match_data):
 	combo_tick = -999
 	match_start_msec = OS.get_ticks_msec()
 	recent_moves = {}
+	human_delay_until = {}
+	human_deliberating = {}
 	logged_submits = 0
 	projectiles = []
 	_hp_seen = {}
@@ -123,6 +140,7 @@ func on_game_started(g, match_data):
 				neural.load_state()
 	else:
 		neural = null
+	_install_gpaca()
 	match_version = _game_version()
 	if engine != null and engine.cfg != null:
 		engine.cfg.set_flag("_game_version_cache", match_version)
@@ -165,24 +183,75 @@ func set_neural(enabled: bool):
 			neural.save_state()
 		neural = null
 
+# Build (once) and reset the GPACA modules for a new match, and apply the
+# personality the player picked. Idempotent across matches.
+func _install_gpaca():
+	if worldmodel == null:
+		var wm = load("res://pzx/worldmodel.gd")
+		if wm != null:
+			worldmodel = wm.new()
+	if workspace == null:
+		var ws = load("res://pzx/workspace.gd")
+		if ws != null:
+			workspace = ws.new()
+	if goals == null:
+		var gl = load("res://pzx/goals.gd")
+		if gl != null:
+			goals = gl.new()
+	if episodic == null:
+		var em = load("res://pzx/memory.gd")
+		if em != null:
+			episodic = em.new()
+			episodic.load_state()
+	if learner == null:
+		var ln = load("res://pzx/learner.gd")
+		if ln != null:
+			learner = ln.new()
+	if worldmodel != null:
+		worldmodel.reset()
+	if workspace != null:
+		workspace.reset()
+	if learner != null:
+		learner.set_stores(adapt, neural, episodic)
+	# Personality: the player's chosen whole-character preset (personality.gd),
+	# applied through the goals/motivation module so it drives every decision.
+	if goals != null:
+		var pname := String(cfg.get_flag("personality", "balanced")) if cfg != null else "balanced"
+		goals.set_personality(pname)
+
 func on_game_ended(g, winner):
 	stats.matches = stats.get("matches", 1)
 	var w = int(winner)
+	var dur_sec := float(OS.get_ticks_msec() - match_start_msec) / 1000.0
 	if w == 1 or w == 2:
 		# Kill-fast shaping: the objective is to win, so reward closing the match
 		# quickly and apply a small penalty for dragging it out. The penalty is
 		# paired with the speed reward (and kept minor) so it nudges, not punishes.
-		var dur_sec := float(OS.get_ticks_msec() - match_start_msec) / 1000.0
 		var speed := clamp((90.0 - dur_sec) / 90.0, -0.5, 1.0)
 		if last_action.has(w):
 			_adapt_reward(String(last_action[w]), last_action_ctx.get(w, {}), 2.0 + speed, w)
 		var loser = (w % 2) + 1
 		if last_action.has(loser):
 			_adapt_reward(String(last_action[loser]), last_action_ctx.get(loser, {}), -1.0, loser)
+		# Learner: credit the proposer behind the winning/losing decision.
+		if learner != null:
+			learner.record("skills", clamp(speed, -0.5, 1.0))
 	if adapt != null:
 		adapt.save_state()
 	if neural != null:
 		neural.save_state()
+	# GPACA: record the episode, then consolidate the learned stores.
+	if episodic != null:
+		episodic.log_episode({
+			"winner": w,
+			"duration_sec": dur_sec,
+			"personality": goals.personality() if goals != null else "",
+			"style": String(cfg.get_flag("style", "balanced")) if cfg != null else "",
+			"turns": int(stats.get("turns", 0)),
+			"hits": int(stats.get("hits_landed", 0)),
+		})
+	if learner != null:
+		learner.consolidate()
 	pending = {}
 	turn_player = 0
 	combo_pid = 0
@@ -202,6 +271,8 @@ func on_player_actionable(player):
 	turn_player = pid
 	var opp = _field(player, "opponent", null)
 	var ctx := _context(player, opp)
+	# GPACA cycle: fill the workspace, then propose / arbitrate / shield below.
+	_fill_workspace(player, opp, ctx)
 	var actions := _candidates(player, pid)
 	if actions.empty():
 		_queue(pid, "Continue", null, ctx, {})
@@ -226,6 +297,9 @@ func on_player_acted(player, action, data, extra):
 	if not me.has(pid):
 		opp_last_action = act
 		opp_last_ctx = last_action_ctx.get(pid, {})
+		# Fold the observation into the world model's belief (and measure surprise).
+		if worldmodel != null:
+			worldmodel.update(_classify_action(act), act)
 		opp_counts[act] = int(opp_counts.get(act, 0)) + 1
 		var ocat := _classify_action(act)
 		opp_cat_counts[ocat] = int(opp_cat_counts.get(ocat, 0)) + 1
@@ -334,6 +408,8 @@ func _track_hp(g):
 			if _classify_action(act) == "offense":
 				stats.hits_landed = int(stats.get("hits_landed", 0)) + 1
 				_adapt_reward(act, last_action_ctx.get(pid, {}), 0.25, pid)
+				if learner != null:
+					learner.record("skills", 0.5)
 				# Combo knowledge: if the move that just connected has a follow-up,
 				# mark a combo window so the next decision prefers chaining it.
 				var props: Dictionary = props_by_name.get(act, {})
@@ -383,6 +459,19 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary) -> Dictionary:
 	var reach_w := float(st.get("reach", 1.0))
 	var combo_w := float(st.get("combo", 0.5))
 	var flashy_w := float(st.get("flashy", 0.0))
+	# The active personality (the agent's whole character) modulates the tactical
+	# style above. Drives are 0..2 with 1.0 neutral, so a personality genuinely
+	# re-shapes every preference rather than just renaming it.
+	var drv := _personality_drives()
+	aggression *= float(drv.get("aggr", 1.0))
+	defense *= float(drv.get("def", 1.0))
+	proj_w *= float(drv.get("zone", 1.0))
+	grab_w *= float(drv.get("grab", 1.0))
+	combo_w *= float(drv.get("combo", 1.0))
+	flashy_w *= float(drv.get("flashy", 1.0))
+	risk = max(risk * float(drv.get("risk", 1.0)), 0.2)
+	var hitseek_w := float(drv.get("hitseek", 1.0))
+	var patience_w := float(drv.get("patience", 1.0))
 	var threat := int(ctx.get("threat", 0))
 	var punish := bool(ctx.get("punish", false))
 	var dist := int(ctx.get("dist", 300))
@@ -396,6 +485,7 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary) -> Dictionary:
 	var stagnant := bool(ctx.get("stagnant", false))
 	var press := float(st.get("press", 1.0))
 	var pred_cat := String(ctx.get("pred_category", ""))
+	var deliberate := bool(ctx.get("deliberate", false))
 	for a in actions:
 		var s := 0.0
 		var cls := _classify_cand(a)
@@ -503,6 +593,32 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary) -> Dictionary:
 			s += 0.2
 		if punish and bool(props.get("can_counter_hit", false)):
 			s += 0.2
+		# Hit-seeking ("goes for hits"): favour moves that reliably connect and
+		# punish recovery over inert options. Only kicks in above neutral drive.
+		if hitseek_w > 1.0:
+			var hs := hitseek_w - 1.0
+			if punish and cls == "offense":
+				s += 0.4 * hs
+			var hs_reach := int(props.get("reach", 0))
+			if hs_reach > 0 and dist <= hs_reach + 60 and cls == "offense":
+				s += 0.25 * hs
+			var hs_startup := int(props.get("startup", -1))
+			if hs_startup >= 0 and hs_startup <= 10 and cls == "offense":
+				s += 0.2 * hs
+		# Patience: value the counter-play option when nothing is incoming, and
+		# shy away from slow reckless commits.
+		if patience_w > 1.0 and threat == 0:
+			if cls == "defense":
+				s += 0.15 * (patience_w - 1.0)
+			elif cls == "offense" and int(props.get("startup", 99)) > 20:
+				s -= 0.1 * (patience_w - 1.0)
+		# Metacognition: when the world model is surprised or its belief is shaky,
+		# lean careful — favour defense and avoid slow, reckless commits.
+		if deliberate:
+			if cls == "defense":
+				s += 0.2
+			elif cls == "offense" and int(props.get("startup", 99)) > 14:
+				s -= 0.15
 		# Same-move penalty (history-based, recency-weighted).
 		s -= _repetition_penalty(pid, String(a.name))
 		s += _learned_score(a, ctx, st)
@@ -551,10 +667,48 @@ func _style_explore(a: Dictionary, st: Dictionary) -> float:
 	var e := float(st.get("explore", 0.0))
 	if e <= 0.0:
 		return 0.0
+	# The personality's adaptiveness drive scales exploration too.
+	var drv := _personality_drives()
+	e *= float(drv.get("adapt", 1.0))
+	if e <= 0.0:
+		return 0.0
 	var n := 0
 	if adapt != null:
 		n = int(adapt.counts.get(String(a.get("name", "")), 0))
 	return e * (1.0 / (1.0 + float(n)))
+
+# The active personality's drive vector (from the goals/motivation module), or
+# an empty dict (callers treat missing drives as neutral 1.0).
+func _personality_drives() -> Dictionary:
+	if goals != null:
+		return goals.drives()
+	return {}
+
+# Humanizer: how long to "deliberate" before committing this turn, in ms.
+# A person playing a fighting game doesn't lock in instantly — they weigh
+# options for a couple of seconds. This returns a randomized pause in
+# [min, max] with the occasional longer hesitation, so the timing never looks
+# patterned. Returns 0 when humanising is off. Kept well under the 30s turn
+# timer so it can never stall a turn.
+func _human_delay_ms() -> int:
+	if cfg == null or not bool(cfg.get_flag("humanize", true)):
+		return 0
+	var lo: int = int(cfg.get_flag("humanize_min_ms", 3000))
+	var hi: int = int(cfg.get_flag("humanize_max_ms", 5500))
+	if hi < lo:
+		hi = lo
+	if lo < 0:
+		lo = 0
+	var span: int = hi - lo + 1
+	if span < 1:
+		span = 1
+	var d: int = lo + randi() % span
+	# ~12% of the time, hesitate a little longer (the "+" past the base range).
+	if randf() < 0.12:
+		d += 400 + randi() % 2100
+	if d > 12000:
+		d = 12000
+	return d
 
 # Combined learned adjustment: per-action linear model + optional neural net.
 func _learned_score(a: Dictionary, ctx: Dictionary, st: Dictionary) -> float:
@@ -585,6 +739,7 @@ func _context(fighter, opp) -> Dictionary:
 		"dist": 300, "hp_diff": 0, "threat": 0, "counter": false,
 		"meter": 0, "meter_max": 100, "punish": false,
 		"stagnant": false, "momentum": 0.0, "max_hp": 1500, "pred_category": "",
+		"deliberate": false, "surprise": 0.0,
 	}
 	if fighter == null:
 		return ctx
@@ -602,11 +757,62 @@ func _context(fighter, opp) -> Dictionary:
 	ctx.stagnant = bool(_stagnant.get(pid, false))
 	ctx.momentum = float(momentum.get(pid, 0.0))
 	ctx.pred_category = _predict_opp_category(opp)
+	# GPACA metacognition: flag turns where the world model is surprised or its
+	# belief is shaky, so the decision leans careful instead of greedy.
+	if worldmodel != null:
+		ctx.surprise = worldmodel.surprise()
+		ctx.deliberate = _metacognition_deliberate()
 	return ctx
 
+# Metacognition (GPACA section 15): decide whether this turn is worth extra
+# care. True when the opponent did something the belief did not expect, or the
+# belief itself is not yet trustworthy. The learner can never switch this off.
+func _metacognition_deliberate() -> bool:
+	if worldmodel == null:
+		return false
+	# Needs some history before surprise means anything.
+	if worldmodel.sample_count() < 5:
+		return false
+	# High surprise (a big jump over the running baseline) => deliberate.
+	if worldmodel.surprise() > 3.0:
+		return true
+	# A recently-detected pattern change => re-evaluate carefully.
+	if worldmodel.change_count() > 0 and worldmodel.confidence() < 0.5:
+		return true
+	# Low confidence overall => be cautious.
+	if worldmodel.confidence() < 0.25:
+		return true
+	return false
+
+# GPACA workspace: drop the items that matter for this decision into the bounded
+# scratchpad so the reasoning/proposal stages read from one place.
+func _fill_workspace(fighter, opp, ctx: Dictionary):
+	if workspace == null:
+		return
+	workspace.reset()
+	var pid := _player_id(fighter)
+	# Goals and constraints are pinned (never evicted).
+	if goals != null:
+		workspace.put("goal", "goal", goals.goal, 1.0, true)
+		for c in goals.constraints:
+			workspace.put("constraint:" + String(c.id), "constraint", c.rule, 1.0, true)
+	# Percepts with salience.
+	workspace.put("threat", "percept", ctx.get("threat", 0), 0.5 + 0.3 * float(ctx.get("threat", 0)))
+	workspace.put("punish", "percept", bool(ctx.get("punish", false)), 0.9 if bool(ctx.get("punish", false)) else 0.2)
+	workspace.put("dist", "percept", ctx.get("dist", 300), 0.4)
+	workspace.put("prediction", "percept", String(ctx.get("pred_category", "")), 0.6)
+	workspace.put("stagnant", "percept", bool(ctx.get("stagnant", false)), 0.7 if bool(ctx.get("stagnant", false)) else 0.2)
+	workspace.put("surprise", "percept", float(ctx.get("surprise", 0.0)), 0.6)
+	# Active drives (the personality).
+	if goals != null:
+		workspace.put("drives", "drive", goals.drives(), 0.8, true)
+
 # Predict the opponent's next move category from its observed habit. Returns ""
-# when there isn't enough data or no clear dominant pattern.
+# when there isn't enough data or no clear dominant pattern. Prefers the world
+# model's belief (which also tracks surprise and pattern changes).
 func _predict_opp_category(opp) -> String:
+	if worldmodel != null:
+		return worldmodel.dominant_category()
 	if opp == null or opp_total < 4:
 		return ""
 	var best := ""
@@ -747,6 +953,8 @@ func _queue(pid: int, action: String, data, ctx: Dictionary, props: Dictionary):
 	pending[pid] = {"action": action, "data": data, "ts": OS.get_ticks_msec()}
 	last_action[pid] = action
 	last_action_ctx[pid] = ctx
+	# Humanizer: hold this commit behind a variable "thinking" pause.
+	human_delay_until[pid] = OS.get_ticks_msec() + _human_delay_ms()
 	# Remember the pick (most recent first) for the same-move penalty.
 	var hist = recent_moves.get(pid, [])
 	if typeof(hist) != TYPE_ARRAY:
@@ -856,6 +1064,9 @@ func poll():
 	for pid in pending.keys():
 		var p = pending.get(pid, null)
 		if p == null:
+			continue
+		# Humanizer: wait out the variable deliberation pause before committing.
+		if OS.get_ticks_msec() < int(human_delay_until.get(pid, 0)):
 			continue
 		if _submit(int(pid), String(p.action), p.data):
 			continue

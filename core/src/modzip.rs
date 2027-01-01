@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 pub const MOD_NAME: &str = "pzx";
-pub const MOD_VERSION: &str = "0.5.0";
+pub const MOD_VERSION: &str = "0.6.0";
 
 const MODMAIN: &str = "extends Node\n# PZX mod entry point (Mode B: installed through the game's own mod loader).\n# The engine bootstraps itself from here; the same payload also runs when the\n# patcher wires it directly into the APK.\n#\n# The mod loader instantiates this script with ModLoader as the argument\n# (item[0].new(self)), so _init must accept it.\n\nfunc _init(modLoader = null):\n\tpass\n\nfunc _ready():\n\tvar s = load(\"res://pzx/engine.gd\")\n\tif s != null:\n\t\tvar e = s.new()\n\t\te.name = \"PZXEngine\"\n\t\tadd_child(e)\n\t\te.start()\n";
 

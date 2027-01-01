@@ -26,6 +26,17 @@ const DEFAULTS := {
 	# for a mix of everything). style_blend is 0..1 (0 = pure primary).
 	"style_mix": "",
 	"style_blend": 0.0,
+	# Personality: the agent's whole playing character (personality.gd). The
+	# depth tier (easy/medium/hard) controls how many presets are offered.
+	"personality": "balanced",
+	"personality_tier": "easy",
+	# Humanizer: variable "deliberation" pause before committing, so play doesn't
+	# look instant/robotic. Defaults ~3-5s, randomized, turn-timer safe.
+	"humanize": true,
+	"humanize_min_ms": 3000,
+	"humanize_max_ms": 5500,
+	# Hide the overlay menu (it overlaps the game). A small restore dot remains.
+	"hide_menu": false,
 }
 
 var data := {}
