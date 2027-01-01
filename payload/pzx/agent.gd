@@ -91,6 +91,8 @@ var _pending_proj := {}    # pid -> list of unresolved projectile offenses
 var _usage := {}           # pid -> move name -> uses this match
 var last_plan_data := {}   # pid -> defensive plan (block height/parry timing/dodge dir)
 var _last_guard_tick := {} # pid -> game tick of our last successful block/parry
+var _last_guard_kind := {} # pid -> "block"/"parry" of that guard (window length)
+var _def_streak := {}      # pid -> {"kind": String, "n": int} same-kind defense runs
 
 # --- v0.7.0 cognitive overhaul state -------------------------------------
 var _cog_script = null       # cogparams.gd script (canonical cognitive params)
@@ -183,6 +185,8 @@ func on_game_started(g, match_data):
 	_usage = {}
 	last_plan_data = {}
 	_last_guard_tick = {1: -999, 2: -999}
+	_last_guard_kind = {1: "", 2: ""}
+	_def_streak = {}
 	momentum = {1: 0.0, 2: 0.0}
 	_pos_hist = {}
 	_stagnant = {1: false, 2: false}
@@ -621,11 +625,11 @@ func _evaluate_pending(g):
 		if f == null:
 			continue
 		var o = _player(g, (pid % 2) + 1)
-		var fp2 = _call(f, "get_pos", [])
-		if fp2 == null or typeof(fp2) != TYPE_VECTOR2:
+		var fp2 = _fighter_pos(f)
+		if fp2 == null:
 			continue
-		var dx := float(fp2.x) - float(pe.get("x", float(fp2.x)))
-		var dy := float(fp2.y) - float(pe.get("y", float(fp2.y)))
+		var dx = float(fp2.x) - float(pe.get("x", float(fp2.x)))
+		var dy = float(fp2.y) - float(pe.get("y", float(fp2.y)))
 		var hp_now := int(_field(f, "hp", int(pe.get("hp", 0))))
 		var meter_now := int(_field(f, "super_meter", int(pe.get("meter", 0))))
 		var supers_now := int(_field(f, "supers_available", int(pe.get("supers", 0))))
@@ -675,8 +679,8 @@ func _track_position(g):
 		var f = _player(g, pid)
 		if f == null:
 			continue
-		var p = _call(f, "get_pos", [])
-		if p == null or typeof(p) != TYPE_VECTOR2:
+		var p = _fighter_pos(f)
+		if p == null:
 			continue
 		var hist = _pos_hist.get(pid, [])
 		hist.append(float(p.x))
@@ -1153,6 +1157,10 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary):
 	var advantage := bool(ctx.get("advantage", false))
 	var dist := int(ctx.get("dist", 300))
 	var hp_diff := int(ctx.get("hp_diff", 0))
+	# Comeback pressure (v0.7.2): how far behind this seat is (0..1). A deficit
+	# discounts static turtling and amplifies punish/counterattack value — the
+	# passive "block forever while losing" loop is exactly what this breaks.
+	var deficit := clamp(float(-hp_diff) / 300.0, 0.0, 1.0)
 	var supers := int(_field(fighter, "supers_available", 0))
 	var pid := _player_id(fighter)
 	var key := String(ctx.get("enemy_key", ""))
@@ -1356,7 +1364,7 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary):
 			a["_aimchk"] = aimchk if typeof(aimchk) == TYPE_DICTIONARY else {}
 		if threat >= 2:
 			if cls == "defense":
-				s += 2.0 * defense
+				s += 2.0 * defense * (1.0 - 0.35 * deficit)
 			elif cls == "movement":
 				s += 0.6 * defense
 			else:
@@ -1364,12 +1372,12 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary):
 				s -= 0.4 / risk
 		elif threat == 1:
 			if cls == "defense":
-				s += 0.8 * defense
+				s += 0.8 * defense * (1.0 - 0.3 * deficit)
 			elif cls == "movement":
 				s += 0.5
 		if punish:
 			if cls == "offense":
-				s += 1.2 + 1.6 * aggression
+				s += (1.2 + 1.6 * aggression) * (1.0 + 0.4 * deficit)
 				# Fast moves are better punishers.
 				var startup := int(props.get("startup", -1))
 				if startup >= 0 and startup <= 8:
@@ -1384,9 +1392,15 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary):
 				s += 0.4 * dmg_w * float(props.get("damage", 0)) / 100.0 * aggression
 			elif cls == "defense":
 				s -= 0.1
-		if advantage and cls == "offense":
-			# Frame advantage after a block/parry: press the punish.
-			s += 0.5 + 0.4 * aggression
+		if advantage:
+			if cls == "offense":
+				# Counterattack window (v0.7.2): the attack we just stopped left
+				# the opponent in recovery — pressing it beats any further
+				# defense, and it scales with how far behind we are.
+				s += 0.8 + 0.5 * aggression
+			elif cls == "defense":
+				# Stacking more block inside our own free-hit window wastes it.
+				s -= 0.45
 		# Spacing sense driven by the move's real reach, weighted by style.
 		var reach := int(props.get("reach", 0))
 		if dist > 260:
@@ -1680,6 +1694,15 @@ func _pick_best(actions: Array, fighter, opp, ctx: Dictionary):
 				if m_anim > f_start_mv + 6:
 					s -= clamp(float(m_anim - f_start_mv) / 30.0, 0.0, 1.0) \
 							* (1.2 - 0.3 * cog_risk)
+		# Same-answer repetition (v0.7.2): blocking the same way over and over
+		# is the predictable turtle an opponent learns to beat — repeated
+		# identical defensive answers get penalized so the agent shifts guard
+		# height, parries, or evades instead of locking into one block.
+		var dsx = _def_streak.get(pid, null)
+		if typeof(dsx) == TYPE_DICTIONARY and int(dsx.get("n", 0)) >= 3:
+			var dkx := _defense_kind(nm, props)
+			if dkx != "" and dkx == String(dsx.get("kind", "")):
+				s -= min(0.6, 0.15 * float(int(dsx.get("n", 0)) - 2))
 		# Same-move penalty (history-based, recency-weighted) + usage balance.
 		s -= _repetition_penalty(pid, nm)
 		s -= _usage_penalty(pid, nm)
@@ -1762,7 +1785,13 @@ func _defense_kind(name: String, props) -> String:
 		if "low" in low:
 			return "brace_low"
 		return "brace_high"
-	if nm.begins_with("Parry") or title == "Block" or title == "Block Low" or nm == "ParryAir":
+	# Parries and plain blocks are DISTINCT answers (v0.7.2): a well-timed
+	# parry costs no chip damage and opens the biggest counterattack window,
+	# while a block is the reliable-but-chippy fallback. They used to share
+	# one kind, which is why the agent contented itself with blocking forever.
+	if nm.begins_with("Parry") or nm == "ParryAir":
+		return "parry"
+	if title == "Block" or title == "Block Low":
 		return "block"
 	if nm.begins_with("Roll") or nm == "TechRoll" or nm == "SpotDodge" or "dodge" in title.to_lower():
 		return "roll"
@@ -1804,8 +1833,27 @@ func _defense_score(a: Dictionary, ctx: Dictionary, st: Dictionary, drv: Diction
 		score -= 1.0 * gb * dw
 		if matched < 0.2:
 			score -= 0.6 * dw
-		if parri > 0.2 and timing > 0:
-			score += 0.6 * parri * dw
+	elif kind == "parry":
+		# Perfect-parry preference (v0.7.2): a parry timed to a PARRIABLE,
+		# readable attack is the best answer — no chip damage, and the biggest
+		# counterattack window. Without readable timing a mistimed parry is a
+		# free hit, so the reliable block becomes the better answer instead.
+		var conf := float(ctx.get("pred_confidence", 0.0))
+		var parry_read := parri >= 0.22 and timing > 0
+		var matched_p := high if high >= low else low
+		var miss_p := total_h - matched_p
+		if parry_read:
+			score += (1.05 + 1.25 * parri + 0.55 * conf) * dw
+			# Grabs beat parries like they beat blocks — a parry timed at a
+			# grab is a free hit, so the grab mass must dominate the bonus.
+			score -= 3.4 * grab * dw
+			score -= 1.0 * gb * dw
+			score -= 1.4 * miss_p * dw
+		else:
+			score += 0.3 * dw
+			score -= 1.3 * dw
+			score -= 2.6 * grab * dw
+			score -= 1.4 * miss_p * dw
 	elif kind == "push":
 		var supers := int(ctx.get("supers", 0))
 		if supers <= 0:
@@ -1972,10 +2020,10 @@ func _context(fighter, opp) -> Dictionary:
 	ctx.max_hp = max(int(_field(fighter, "MAX_HEALTH", 1500)), 1)
 	ctx.meter = int(_field(fighter, "super_meter", 0))
 	ctx.supers = int(_field(fighter, "supers_available", 0))
-	var fp = _call(fighter, "get_pos", [])
-	var op = _call(opp, "get_pos", [])
-	if fp != null and op != null and typeof(fp) == TYPE_VECTOR2 and typeof(op) == TYPE_VECTOR2:
-		ctx.dist = int(abs(fp.x - op.x))
+	var fp = _fighter_pos(fighter)
+	var op = _fighter_pos(opp)
+	if fp != null and op != null:
+		ctx.dist = int(abs(float(fp.x) - float(op.x)))
 		ctx.my_x = float(fp.x)
 		ctx.my_y = float(fp.y)
 		ctx.opp_x = float(op.x)
@@ -2043,9 +2091,13 @@ func _context(fighter, opp) -> Dictionary:
 			}
 	if String(ctx.pred_category) == "":
 		ctx.pred_category = _predict_opp_category(pid)
-	# Frame advantage: opponent stuck in recovery, or we just parried.
+	# Frame advantage: opponent stuck in recovery, or we just guarded. A perfect
+	# parry opens a longer counterattack window than a plain block (v0.7.2).
 	var now_tick := int(_field(game, "current_tick", 0))
-	if now_tick - int(_last_guard_tick.get(pid, -999)) <= 12:
+	var guard_w := 10
+	if String(_last_guard_kind.get(pid, "")) == "parry":
+		guard_w = 14
+	if now_tick - int(_last_guard_tick.get(pid, -999)) <= guard_w:
 		ctx.advantage = true
 	ctx.punish = _in_punish_window(opp)
 	ctx.threat = _threat_level(fighter, opp, ctx)
@@ -2210,6 +2262,26 @@ func _vel_estimate(pid: int) -> float:
 	var a := float(hist[n - 1])
 	var b := float(hist[n - 1 - back])
 	return clamp((a - b) / float(back), -24.0, 24.0)
+
+# Fighter position read that works across position representations: this
+# game's BaseObj.get_pos() returns a {x, y} Dictionary (fixed-point data
+# model), while other builds/versions may expose a Vector2 (get_pos or
+# get_pos_visual). The old code checked `typeof == TYPE_VECTOR2` everywhere
+# and therefore NEVER saw a position — dist defaulted to 300, positions to 0,
+# velocities to 0, and every spatial mechanism ran on phantom data. All read
+# sites now normalize through this helper; null when genuinely unreadable.
+func _fighter_pos(f):
+	if f == null or typeof(f) != TYPE_OBJECT:
+		return null
+	var p = _call(f, "get_pos", [])
+	if p != null and typeof(p) == TYPE_DICTIONARY:
+		return {"x": float(p.get("x", 0)), "y": float(p.get("y", 0))}
+	if p != null and typeof(p) == TYPE_VECTOR2:
+		return {"x": float(p.x), "y": float(p.y)}
+	var pv = _call(f, "get_pos_visual", [])
+	if pv != null and typeof(pv) == TYPE_VECTOR2:
+		return {"x": float(pv.x), "y": float(pv.y)}
+	return null
 
 # trajectory.gd accessors (static helpers; lazily loaded once).
 func _traj_get():
@@ -2851,7 +2923,7 @@ func _plan_for(a: Dictionary, ctx: Dictionary, fighter, opp) -> Dictionary:
 	var plan := {"name": nm, "kind": kind}
 	var high := float(prof.get("high", 0.0))
 	var low := float(prof.get("low", 0.0))
-	if kind == "block":
+	if kind == "block" or kind == "parry":
 		var use_high := high >= low
 		var inc = ctx.get("incoming", {})
 		if typeof(inc) == TYPE_DICTIONARY:
@@ -2931,14 +3003,22 @@ func _queue(pid: int, action: String, data, ctx: Dictionary, props: Dictionary, 
 				ulu = {}
 				_util_last_used[pid] = ulu
 			ulu[action] = int(_field(game, "current_tick", 0))
-		if cls == "defense" and int(ctx.get("threat", 0)) >= 1:
+		if cls == "defense":
 			var dk := _defense_kind(action, props)
 			if dk != "":
-				_metric_event(pid, "def", dk)
-				var last_k := String(_last_def_kind.get(pid, ""))
-				if last_k != "" and dk != last_k:
-					_metric_event(pid, "def_shift", dk)
-				_last_def_kind[pid] = dk
+				# Same-answer streak tracking (v0.7.2): repeated identical
+				# defensive answers feed the variety penalty in scoring.
+				var ds = _def_streak.get(pid, null)
+				if typeof(ds) == TYPE_DICTIONARY and String(ds.get("kind", "")) == dk:
+					ds["n"] = int(ds.get("n", 0)) + 1
+				else:
+					_def_streak[pid] = {"kind": dk, "n": 1}
+				if int(ctx.get("threat", 0)) >= 1:
+					_metric_event(pid, "def", dk)
+					var last_k := String(_last_def_kind.get(pid, ""))
+					if last_k != "" and dk != last_k:
+						_metric_event(pid, "def_shift", dk)
+					_last_def_kind[pid] = dk
 		# Effect-model watch (v0.7.1): measure what this action ACTUALLY did —
 		# displacement, resource cost/gain, damage dealt/taken — a few ticks
 		# from now. This is the universal capability discovery: every modded
@@ -2946,13 +3026,13 @@ func _queue(pid: int, action: String, data, ctx: Dictionary, props: Dictionary, 
 		# assumed from its type label or name.
 		var f_snap = _player(game, pid)
 		var o_snap = _player(game, (pid % 2) + 1)
-		var fp_s = _call(f_snap, "get_pos", [])
+		var fp_s = _fighter_pos(f_snap)
 		_pending_eval[pid] = {
 			"action": action,
 			"tick": int(_field(game, "current_tick", 0)),
 			"cls": cls,
-			"x": float(fp_s.x) if fp_s != null and typeof(fp_s) == TYPE_VECTOR2 else 0.0,
-			"y": float(fp_s.y) if fp_s != null and typeof(fp_s) == TYPE_VECTOR2 else 0.0,
+			"x": float(fp_s.x) if fp_s != null else 0.0,
+			"y": float(fp_s.y) if fp_s != null else 0.0,
 			"hp": int(_field(f_snap, "hp", -1)),
 			"meter": int(_field(f_snap, "super_meter", 0)),
 			"supers": int(_field(f_snap, "supers_available", 0)),
@@ -3026,10 +3106,22 @@ func write_status():
 	if enemy != null and g != null:
 		enemy_keys_out = enemy.enemy_keys()
 		enemy_p1_out = enemy.summary(_opp_key(1))
+	# Exact positions + guard state (v0.7.2): "where are they right now" as
+	# inspectable text — no visuals needed.
+	var p1p = _fighter_pos(a)
+	var p2p = _fighter_pos(b)
+	var gs1 = _def_streak.get(1, null)
+	var gs2 = _def_streak.get(2, null)
 	var d = {
 		"msec": now,
 		"game": g != null,
 		"over": _game_over(g),
+		"p1_pos": [round(float(p1p.x)), round(float(p1p.y))] if p1p != null else null,
+		"p2_pos": [round(float(p2p.x)), round(float(p2p.y))] if p2p != null else null,
+		"guards": {
+			"1": gs1 if typeof(gs1) == TYPE_DICTIONARY else {},
+			"2": gs2 if typeof(gs2) == TYPE_DICTIONARY else {},
+		},
 		"tick": _field(g, "current_tick", -1) if g != null else -1,
 		"paused": _field(g, "game_paused", null),
 		"p1t": _field(g, "p1_turn", null),
@@ -3260,7 +3352,7 @@ func _real_data(panel, action: String, fighter, fallback, plan = null, aim = nul
 		if dn.has_method("set_facing"):
 			dn.callv("set_facing", [dir])
 		var kind := String(pl.get("kind", ""))
-		if kind == "block":
+		if kind == "block" or kind == "parry":
 			# Override AFTER ParryActionUIData.on_button_selected() auto-read the
 			# opponent's currently selected button.
 			var bh = dn.get_node_or_null("Block Height")
@@ -3410,6 +3502,11 @@ func _resolve_block(blocker, attacker):
 		_adapt_reward(b_act, b_ctx, 0.35, bpid)
 		if learner != null:
 			learner.record("skills", 0.2)
+		# A successful block ALSO opens the counterattack window (v0.7.2):
+		# the attacker is in recovery after being stopped — the defender's
+		# offense should press it instead of stacking more block.
+		_last_guard_tick[bpid] = int(_field(game, "current_tick", 0))
+		_last_guard_kind[bpid] = "block"
 
 func _resolve_parry(parrier, attacker):
 	var bpid := _player_id(parrier)
@@ -3440,6 +3537,7 @@ func _resolve_parry(parrier, attacker):
 		if learner != null:
 			learner.record("skills", 0.35)
 		_last_guard_tick[bpid] = int(_field(game, "current_tick", 0))
+		_last_guard_kind[bpid] = "parry"
 
 func _state_name(f) -> String:
 	if f == null:

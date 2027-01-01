@@ -325,7 +325,7 @@ func _build():
 	_apply_menu_visibility()
 
 func _version_line() -> String:
-	var v := "payload 0.7.1"
+	var v := "payload 0.7.3"
 	if engine != null and engine.cfg != null:
 		v += " | game " + str(engine.cfg.get_flag("_game_version_cache", "?"))
 	return v

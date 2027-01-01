@@ -11,7 +11,7 @@ pub mod modzip;
 pub mod jni_bridge;
 
 /// Version of the patch logic itself (bumped when strategies/payload change).
-pub const PATCHER_VERSION: &str = "0.7.1";
+pub const PATCHER_VERSION: &str = "0.7.3";
 
 /// Wiring strategy used for a given input APK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
