@@ -89,6 +89,7 @@ func _blank_entry() -> Dictionary:
 		"recent_opp": [],
 		"my_moves": {},
 		"responses": {},
+		"counter_tries": {},
 		"wins": 0,
 		"losses": 0,
 	}
@@ -108,6 +109,8 @@ func _normalize(e: Dictionary) -> Dictionary:
 		e["my_moves"] = {}
 	if typeof(e.get("responses", null)) != TYPE_DICTIONARY:
 		e["responses"] = {}
+	if typeof(e.get("counter_tries", null)) != TYPE_DICTIONARY:
+		e["counter_tries"] = {}
 	if e.get("opp_last", null) == null:
 		e["opp_last"] = ""
 	return e
@@ -228,7 +231,10 @@ func observe_opponent(key: String, action: String, props, ctx):
 
 # Record the outcome of our own move against this enemy.
 # outcome: "hit", "blocked", "parried", "miss", "taken"
-func record_my_move(key: String, action: String, outcome: String, dmg: int = 0):
+# `bucket` (optional) is the spacing bucket at commit time ("close"/"mid"/"far"
+# or ""); per-bucket counts let the adjustment learn WHERE a move works, with
+# shrinkage back to the global rate so one lucky context does not own it.
+func record_my_move(key: String, action: String, outcome: String, dmg: int = 0, bucket: String = ""):
 	action = String(action)
 	if action == "":
 		return
@@ -252,6 +258,26 @@ func record_my_move(key: String, action: String, outcome: String, dmg: int = 0):
 		m["miss"] = int(m.get("miss", 0)) + 1
 	elif outcome == "taken":
 		m["taken"] = int(m.get("taken", 0)) + 1
+	# Per-spacing refinement (optional layer; global counts above stay valid).
+	var b := String(bucket)
+	if b != "":
+		if typeof(m.get("ctx", null)) != TYPE_DICTIONARY:
+			m["ctx"] = {}
+		var cm = m["ctx"].get(b, null)
+		if typeof(cm) != TYPE_DICTIONARY:
+			cm = {"n": 0, "hit": 0, "blocked": 0, "parried": 0, "miss": 0, "taken": 0}
+			m["ctx"][b] = cm
+		cm["n"] = int(cm.get("n", 0)) + 1
+		if outcome == "hit":
+			cm["hit"] = int(cm.get("hit", 0)) + 1
+		elif outcome == "blocked":
+			cm["blocked"] = int(cm.get("blocked", 0)) + 1
+		elif outcome == "parried":
+			cm["parried"] = int(cm.get("parried", 0)) + 1
+		elif outcome == "miss":
+			cm["miss"] = int(cm.get("miss", 0)) + 1
+		elif outcome == "taken":
+			cm["taken"] = int(cm.get("taken", 0)) + 1
 	_touch()
 
 # Record what happened when the enemy used `enemy_action` against us.
@@ -259,8 +285,15 @@ func record_my_move(key: String, action: String, outcome: String, dmg: int = 0):
 #       "whiff" (it missed on its own / out of range)
 # our_action is what we had chosen that same turn; our_is_defense says whether
 # it was a defensive state (used for the learned response table).
+# `dmg` (optional) is the damage this enemy action did to us, accumulated per
+# tactic so "what is this move actually costing me" is answerable.
+# `our_class` (optional) is our action's class ("offense"/"defense"/"movement");
+# when given, the counter-tries table learns answers from EVERY class — including
+# evasive movement — instead of only from defensive states. That closes the
+# cold-start hole where a counter (e.g. stepping over a grab) could never be
+# learned because nothing ever suggested trying it.
 func record_enemy_outcome(key: String, enemy_action: String, our_action: String,
-		our_is_defense: bool, kind: String):
+		our_is_defense: bool, kind: String, dmg: int = 0, our_class: String = ""):
 	enemy_action = String(enemy_action)
 	if enemy_action == "" or enemy_action == "Continue":
 		return
@@ -269,14 +302,21 @@ func record_enemy_outcome(key: String, enemy_action: String, our_action: String,
 		return
 	var a = e["opp_actions"].get(enemy_action, null)
 	if typeof(a) != TYPE_DICTIONARY:
-		a = {"n": 0, "hit": 0, "blocked": 0, "whiff": 0}
+		a = {"n": 0, "hit": 0, "blocked": 0, "whiff": 0, "dmg": 0}
 		e["opp_actions"][enemy_action] = a
 	if kind == "hit":
 		a["hit"] = int(a.get("hit", 0)) + 1
+		a["dmg"] = int(a.get("dmg", 0)) + max(dmg, 0)
 	elif kind == "blocked":
 		a["blocked"] = int(a.get("blocked", 0)) + 1
 	elif kind == "whiff":
 		a["whiff"] = int(a.get("whiff", 0)) + 1
+	# Keep the selection count consistent with resolved outcomes: if an outcome
+	# arrives without a matching observation (a missed hook), n must still cover
+	# it, or hit rates compute against too small a denominator.
+	var outcomes := int(a.get("hit", 0)) + int(a.get("blocked", 0)) + int(a.get("whiff", 0))
+	if int(a.get("n", 0)) < outcomes:
+		a["n"] = outcomes
 	var our_low := String(our_action).to_lower()
 	var evasive := "roll" in our_low or "dodge" in our_low or "tech" in our_low
 	if our_is_defense and our_action != "" \
@@ -295,6 +335,41 @@ func record_enemy_outcome(key: String, enemy_action: String, our_action: String,
 			r["fail"] = int(r.get("fail", 0)) + 1
 		else:
 			r["ok"] = int(r.get("ok", 0)) + 1
+	# Counter-tries: every class of answer, not just defensive states.
+	if our_action != "" and our_action != "Continue":
+		var cls := String(our_class)
+		if cls == "":
+			cls = "defense" if our_is_defense else "offense"
+		var evasive_move := cls == "movement" or (cls == "" and evasive)
+		var record := false
+		if kind == "blocked":
+			record = true          # whatever we picked stopped it
+		elif kind == "hit":
+			record = true          # whatever we picked failed to stop it
+		elif kind == "whiff":
+			# It missed on its own: movement that was elsewhere "evaded" it,
+			# a defensive state held safely; a simultaneous whiff carries no
+			# signal about answers and is not recorded.
+			record = evasive_move or our_is_defense or cls == "defense"
+		if record:
+			var ct = e["counter_tries"]
+			var cper = ct.get(enemy_action, null)
+			if typeof(cper) != TYPE_DICTIONARY:
+				cper = {}
+				ct[enemy_action] = cper
+			var c = cper.get(our_action, null)
+			if typeof(c) != TYPE_DICTIONARY:
+				c = {"n": 0, "ok": 0, "fail": 0, "evaded": 0}
+				cper[our_action] = c
+			c["n"] = int(c.get("n", 0)) + 1
+			if kind == "blocked":
+				c["ok"] = int(c.get("ok", 0)) + 1
+			elif kind == "hit":
+				c["fail"] = int(c.get("fail", 0)) + 1
+			elif evasive_move:
+				c["evaded"] = int(c.get("evaded", 0)) + 1
+			elif our_is_defense or cls == "defense":
+				c["ok"] = int(c.get("ok", 0)) + 1
 	_touch()
 
 func record_match_result(key: String, won: bool):
@@ -519,7 +594,16 @@ func predict_incoming(key: String, ctx, props_by_name) -> Dictionary:
 # How well has `action` worked for us against this enemy? Negative = failing
 # (blocked/parried/whiffed/taken), positive = reliable hits. Scaled by weight
 # (the style's enemy_adapt multiplier).
-func my_move_adjustment(key: String, action: String, weight: float) -> float:
+#
+# `bucket` (optional spacing bucket at decision time) refines the estimate with
+# this spacing's own counts, shrunk toward the global rate (k=4 pseudo-counts),
+# so a move that only works up close is not boosted at full range — and one
+# lucky context cannot own the move. Evidence trust grows as n/(n+2.5) instead
+# of saturating at n=2, which keeps early single outcomes from swinging the
+# score (no overfitting to a fluke) while still moving within a handful of
+# observations (smooth in-match adaptation, no oscillation: counts accumulate,
+# they never reset).
+func my_move_adjustment(key: String, action: String, weight: float, bucket: String = "") -> float:
 	if weight <= 0.0:
 		return 0.0
 	var e = _entry(key, false)
@@ -536,16 +620,36 @@ func my_move_adjustment(key: String, action: String, weight: float) -> float:
 	var parried := float(m.get("parried", 0))
 	var miss := float(m.get("miss", 0))
 	var taken := float(m.get("taken", 0))
+	# Blend in the spacing-specific counts with per-field shrinkage toward the
+	# global rates (k pseudo-counts): one lucky context cannot own the move.
+	var b := String(bucket)
+	if b != "" and typeof(m.get("ctx", null)) == TYPE_DICTIONARY:
+		var cm = m["ctx"].get(b, null)
+		if typeof(cm) == TYPE_DICTIONARY:
+			var cn := float(cm.get("n", 0))
+			if cn > 0.0:
+				var k := 4.0
+				var g_hit_rate := hit / n
+				var g_blocked := blocked / n
+				var g_parried := parried / n
+				var g_miss := miss / n
+				var g_taken := taken / n
+				hit = float(cm.get("hit", 0)) + k * g_hit_rate
+				blocked = float(cm.get("blocked", 0)) + k * g_blocked
+				parried = float(cm.get("parried", 0)) + k * g_parried
+				miss = float(cm.get("miss", 0)) + k * g_miss
+				taken = float(cm.get("taken", 0)) + k * g_taken
+				n = cn + k
 	var fail := blocked + parried + miss + taken
-	var seen := clamp(n / 2.0, 0.0, 1.0)
-	var hit_rate := hit / n
-	var fail_rate := fail / n
+	var seen := clamp(n / (n + 2.5), 0.0, 1.0)
+	var hit_rate := hit / max(n, 1.0)
+	var fail_rate := fail / max(n, 1.0)
 	var adj := 0.0
 	adj += (hit_rate - 0.45) * 0.9 * seen
 	adj -= fail_rate * 0.8 * seen
-	if parried >= 1.0 and parried / n >= 0.34:
+	if parried >= 1.0 and fail > 0.0 and parried / max(fail, 1.0) >= 0.34 and n >= 3.0:
 		adj -= 1.2 * clamp(parried / 2.0, 0.5, 1.0)
-	if blocked >= 1.0 and blocked / n >= 0.5:
+	if blocked >= 1.0 and n >= 3.0 and blocked / n >= 0.5:
 		adj -= 0.65 * clamp(blocked / 3.0, 0.5, 1.0)
 	if miss >= 2.0 and hit <= 0.0:
 		adj -= 0.7
@@ -574,6 +678,65 @@ func response_adjustment(key: String, enemy_action: String, our_action: String) 
 	var fail := float(r.get("fail", 0))
 	var rate := (ok + 0.5) / (n + 1.0)
 	return clamp((rate - 0.5) * 1.6, -0.8, 0.8)
+
+# How well has `our_action` worked as an answer to `enemy_action` on this enemy?
+# Reads the counter-tries table (every class of answer, including evasive
+# movement), smoothed and evidence-weighted, in about [-1, 1] * weight.
+func counter_adjustment(key: String, enemy_action: String, our_action: String, weight: float) -> float:
+	if weight <= 0.0:
+		return 0.0
+	var e = _entry(key, false)
+	if e == null:
+		return 0.0
+	var ct = e.get("counter_tries", null)
+	if typeof(ct) != TYPE_DICTIONARY:
+		return 0.0
+	var per = ct.get(String(enemy_action), null)
+	if typeof(per) != TYPE_DICTIONARY:
+		return 0.0
+	var c = per.get(String(our_action), null)
+	if typeof(c) != TYPE_DICTIONARY:
+		return 0.0
+	var n := float(c.get("n", 0))
+	if n <= 0.0:
+		return 0.0
+	var good := float(c.get("ok", 0)) + 0.9 * float(c.get("evaded", 0))
+	var rate := good / (n + 1.0)
+	var trust := clamp(n / (n + 2.5), 0.0, 1.0)
+	return clamp((rate - 0.45) * 1.7, -1.0, 1.0) * trust * weight
+
+# Has a counter-try been recorded for (enemy_action, our_action)? False when
+# this pairing is completely untested — the exploration trigger for trying
+# new answers to a tactic that is hurting us.
+func has_counter_data(key: String, enemy_action: String, our_action: String) -> bool:
+	var e = _entry(key, false)
+	if e == null:
+		return false
+	var ct = e.get("counter_tries", null)
+	if typeof(ct) != TYPE_DICTIONARY:
+		return false
+	var per = ct.get(String(enemy_action), null)
+	if typeof(per) != TYPE_DICTIONARY:
+		return false
+	return per.has(String(our_action))
+
+# How much is `action` actually costing us? Hit rate against us plus accumulated
+# damage, as a 0..1.5 pressure value. Tactics above ~0.5 should raise vigilance
+# (and trigger counter-exploration when answers are untested).
+func tactic_pressure(key: String, action: String) -> float:
+	var e = _entry(key, false)
+	if e == null:
+		return 0.0
+	var a = e["opp_actions"].get(String(action), null)
+	if typeof(a) != TYPE_DICTIONARY:
+		return 0.0
+	var n := int(a.get("n", 0))
+	if n <= 0:
+		return 0.0
+	var rate := float(a.get("hit", 0)) / float(n)
+	var trust := clamp(float(n) / 4.0, 0.0, 1.0)
+	var dmg_weight := clamp(float(a.get("dmg", 0)) / 260.0, 0.0, 0.5)
+	return clamp(rate * trust + dmg_weight * trust, 0.0, 1.5)
 
 # How often the enemy wins with a given action (hit rate vs us), in [0,1].
 func enemy_action_hit_rate(key: String, action: String) -> float:
