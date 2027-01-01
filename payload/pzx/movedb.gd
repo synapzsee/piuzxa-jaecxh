@@ -34,7 +34,7 @@ const CACHE_DIR := "user://pzx"
 # Bump when the action-dict shape or derived values change so stale caches are
 # not reused. (s4: reach uses the true forward far-edge. s5: hitbox scan now
 # keys off `hitbox_type` so body hurtboxes no longer pollute the attack stats.)
-const SCHEMA := 5
+const SCHEMA := 6
 
 var cache := {}          # key -> {"actions": Array, "ts": int}
 var loaded := false
@@ -139,6 +139,11 @@ func _describe_state(state, category: String) -> Dictionary:
 		"has_hitboxes": bool(_field(state, "has_hitboxes", false)),
 		"is_grab": bool(_field(state, "is_grab", false)),
 		"is_guard_break": bool(_field(state, "is_guard_break", false)),
+		# Defense-state identity (s6): brace/counter type, push-block, reblock.
+		"counter_type": int(_field(state, "counter_type", -1)),
+		"is_brace": bool(_field(state, "is_brace", false)) or _field(state, "counter_type", null) != null,
+		"push_block": bool(_field(state, "push", false)),
+		"reblock": bool(_field(state, "reblock", false)),
 		"projectile": _field(state, "projectile_scene", null) != null,
 		"force_speed": _fixed_to_f(_field(state, "force_speed", "0.0")),
 		"enter_force_speed": _fixed_to_f(_field(state, "enter_force_speed", "0.0")),

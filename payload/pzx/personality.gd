@@ -7,9 +7,9 @@ extends Reference
 # how the agent fights, not just a label.
 #
 # Tiers control how many presets you get to choose from:
-#   Easy   -> the first 10 (broad, obvious archetypes)
-#   Medium -> the first 25 (adds nuance and hybrids)
-#   Hard   -> all 50 (the most thorough, finely-tuned set)
+#   Easy   -> the first 11 (broad, obvious archetypes)
+#   Medium -> the first 26 (adds nuance and hybrids)
+#   Hard   -> all 51 (the most thorough, finely-tuned set)
 # The list is ordered broad -> fine-grained, so a higher tier is a superset.
 #
 # Drive scale: 0.0 = absent, 1.0 = neutral, 2.0 = extreme.
@@ -31,13 +31,13 @@ const DRIVES := [
 	"patience", # patience: wait for the opening
 ]
 
-const TIER_CUTOFFS := {"easy": 10, "medium": 25, "hard": 50}
+const TIER_CUTOFFS := {"easy": 11, "medium": 26, "hard": 51}
 const DEFAULT_PERSONALITY := "balanced"
 
 # [name, description, drives[11]] — ordered broad -> fine-grained.
-# Easy = entries 0..9, Medium = 0..24, Hard = 0..49.
+# Easy = entries 0..10, Medium = 0..25, Hard = 0..50.
 const PERSONALITIES := [
-	# ---- Easy (10): broad archetypes ----
+	# ---- Easy (11): broad archetypes ----
 	["balanced", "Fights evenly: attacks when safe, defends when threatened, no extreme habit.",
 		[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]],
 	["brawler", "Lives in your face. Heavy hits, grabs, and pressure; barely blocks.",
@@ -58,8 +58,10 @@ const PERSONALITIES := [
 		[1.1, 0.9, 0.6, 0.8, 2.0, 1.0, 1.1, 1.2, 1.3, 0.9, 1.0]],
 	["scientist", "Tries the unusual on purpose. Studies you and adapts mid-match.",
 		[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.9, 1.0, 2.0, 1.2]],
+	["mahoraga", "Adapts until the same move never works twice. Reads this enemy's habits, counters them by height, timing and type, and drops whatever they block or parry.",
+		[1.15, 1.35, 1.0, 1.0, 1.0, 0.75, 1.05, 0.6, 1.4, 1.95, 1.25]],
 
-	# ---- Medium (11-25): nuance and hybrids ----
+	# ---- Medium (12-26): nuance and hybrids ----
 	["hitrun", "Strikes, backs off, repeats. You can't reach it and it keeps chipping.",
 		[1.1, 1.2, 1.4, 0.6, 0.9, 0.9, 0.9, 0.8, 1.2, 1.1, 1.4]],
 	["pressuremonster", "Total offense. Every second you're neutral is a second it's pressing.",
@@ -91,7 +93,7 @@ const PERSONALITIES := [
 	["adapter", "Watches what works on you and keeps doing exactly that.",
 		[1.1, 1.1, 1.0, 0.9, 1.0, 1.0, 1.1, 0.9, 1.2, 1.8, 1.2]],
 
-	# ---- Hard (26-50): thorough, finely tuned ----
+	# ---- Hard (27-51): thorough, finely tuned ----
 	["duelist", "Optimal spacing and clean trades. Wins the individual exchanges on merit.",
 		[1.2, 1.2, 1.2, 0.8, 1.0, 0.9, 1.1, 0.8, 1.3, 1.1, 1.4]],
 	["storm", "Multi-hit overwhelm. Comes out in waves you can't establish against.",

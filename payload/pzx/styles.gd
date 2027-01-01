@@ -32,6 +32,7 @@ const ORDER := [
 	"combo",
 	"zealot",
 	"lab",
+	"mahoraga",
 ]
 
 # Modifier keys:
@@ -48,6 +49,9 @@ const ORDER := [
 #   explore exploration bonus (variety / faster learning)
 #   risk    risk tolerance (low = more defensive when threatened)
 #   press   pressure/stagnation drive (rewards staying aggressive & advancing)
+#   enemy_adapt  per-enemy adaptation weight (learns this opponent's habits and
+#                what actually works against them; scales the enemy-specific
+#                model and exact counter-play)
 const PROFILES := {
 	"balanced": {
 		"aggr": 1.0, "def": 1.0, "dmg": 1.0, "super": 1.0, "proj": 1.0,
@@ -104,6 +108,11 @@ const PROFILES := {
 		"grab": 1.0, "reach": 1.0, "combo": 0.6, "flashy": 0.2,
 		"explore": 0.60, "risk": 1.0, "press": 1.0,
 	},
+	"mahoraga": {
+		"aggr": 1.15, "def": 1.35, "dmg": 1.35, "super": 1.1, "proj": 1.0,
+		"grab": 1.0, "reach": 1.25, "combo": 0.9, "flashy": 0.1,
+		"explore": 0.12, "risk": 0.75, "press": 1.05, "enemy_adapt": 1.85,
+	},
 }
 
 const DESCRIPTIONS := {
@@ -118,6 +127,7 @@ const DESCRIPTIONS := {
 	"combo": "Combo carry. Chains hit-confirm follow-ups into the largest possible damage string; rewards routes that keep you grounded in a rotation.",
 	"zealot": "Everything forward, nothing held back. Maximum aggression, minimum defense — it would rather trade than back down.",
 	"lab": "The scientist. Deliberately tries rare moves to learn your habits and its own tools faster. Best for training the agent.",
+	"mahoraga": "Precision + adaptation. Reads this specific enemy, keeps what works against them and discards what they block, parry or dodge. Every move they lean on gets countered by height, timing and type, so the same trick stops working on it.",
 	"omni": "A blend of every style at once — flashy, safe, zoning, grabby, combo-heavy. The agent samples its whole toolbox; great for watching it adapt.",
 }
 
@@ -141,7 +151,7 @@ func _neutral() -> Dictionary:
 	return {
 		"aggr": 1.0, "def": 1.0, "dmg": 1.0, "super": 1.0, "proj": 1.0,
 		"grab": 1.0, "reach": 1.0, "combo": 0.5, "flashy": 0.0,
-		"explore": 0.0, "risk": 1.0, "press": 1.0,
+		"explore": 0.0, "risk": 1.0, "press": 1.0, "enemy_adapt": 1.0,
 	}
 
 func profile(name: String) -> Dictionary:
@@ -157,15 +167,21 @@ func profile(name: String) -> Dictionary:
 
 # Average of every real style — the "mix it all" profile.
 func omni_profile() -> Dictionary:
-	var acc := _neutral()
+	var neutral := _neutral()
+	var acc := {}
+	for k in neutral:
+		acc[k] = 0.0
 	var n := 0
 	for nm in ORDER:
 		var p = PROFILES[nm]
 		if typeof(p) != TYPE_DICTIONARY:
 			continue
 		n += 1
-		for k in p:
-			acc[k] = float(acc.get(k, 0.0)) + float(p[k]) / float(n)
+		for k in neutral:
+			acc[k] = float(acc[k]) + float(p.get(k, neutral[k]))
+	if n > 0:
+		for k in acc:
+			acc[k] = float(acc[k]) / float(n)
 	return acc
 
 # Weighted average of two profiles. t=0 -> a, t=1 -> b.
